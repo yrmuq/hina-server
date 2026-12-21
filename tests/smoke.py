@@ -131,6 +131,9 @@ def check():
     for who in [alice,bob]:
         out=sync(who,dict(base=current,body=dict(current,done=True),mutation=uid()))
         assert len([t for t in out["tasks"] if t.get("daily") and t["title"]=="Daily" and not t.get("done")])==1
+    following=next(t for t in out["tasks"] if t["title"]=="Daily" and not t.get("done"))
+    second=sync(bob,dict(base=following,body=dict(following,done=True),mutation=uid()))
+    assert len([t for t in second["tasks"] if t["title"]=="Daily" and not t.get("done")])==1
     call("/api/v1/projects",dict(project=project,share="bob",remove=True),alice)
     assert not sync(bob)["tasks"]
     call("/api/v1/images/"+image,None,bob,403)

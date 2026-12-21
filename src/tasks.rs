@@ -120,6 +120,10 @@ fn merge(old: &V, base: &V, edit: &V) -> Result<V> {
     }) {
         return Err(invalid());
     }
+    // Older series could carry a null checklist after the first completion.
+    if out.get("subtasks").is_some_and(V::is_null) {
+        out.as_object_mut().ok_or_else(invalid)?.remove("subtasks");
+    }
     if let Some(items) = out.get("subtasks") {
         let items = items.as_array().ok_or_else(invalid)?;
         let mut ids = std::collections::HashSet::new();
@@ -355,7 +359,7 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                     successor[k] = V::Null
                 }
                 successor["done"] = json!(false);
-                if let Some(children) = successor["subtasks"].as_array_mut() {
+                if let Some(children) = successor.get_mut("subtasks").and_then(V::as_array_mut) {
                     for item in children {
                         item["done"] = json!(false)
                     }
