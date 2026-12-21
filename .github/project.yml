@@ -1,0 +1,23 @@
+profile: docker
+name: HinaServer
+id: yrmuq.hina-server
+ecosystem: cargo
+architectures: [x86_64, aarch64]
+formats: [docker]
+versions: [VERSION, Cargo.toml, Cargo.lock]
+inputs:
+  - Dockerfile
+  - Cargo.toml
+  - Cargo.lock
+  - compose.yaml
+  - db-init.sh
+  - tests/ci-check.sh
+  - tests/image-smoke.sh
+  - tests/compose.sh
+commands:
+  check: bash tests/ci-check.sh
+  test: bash tests/image-smoke.sh
+docker:
+  license: GPL-3.0-or-later
+  variants:
+    default: Dockerfile

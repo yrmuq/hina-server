@@ -7,13 +7,66 @@
 ---
 
 > [!NOTE]
-> Development build. Use a disposable database on a trusted network. Public deployment has not been validated.
+> Active development on `dev`. Back up PostgreSQL and `/data` before upgrading.
 
 ---
 
-Hina Server is a Rust and Axum backend for a personal and shared offline task planner. It synchronizes devices and hosts a separate administration interface.
+Hina Server is a self-hosted Rust and Axum backend for the offline-first personal and shared Hina task planner. It provides delta synchronization, built-in 2FA authentication, a separate administration interface, local or S3 attachment storage, REST API with OpenAPI, outgoing signed Webhooks, and Streamable HTTP / stdio MCP integration.
 
-[Development setup and implemented API](docs/development.md) · [Architecture and acceptance criteria](docs/architecture.md)
+---
+
+## Features
+
+- **Offline-first synchronization** — delta sync with per-project clocks, field-level conflict merging, idempotency receipts, and long-poll wake-ups.
+- **Built-in security & 2FA** — Argon2id passwords, mandatory TOTP with replay protection, one-time recovery codes, rotating refresh tokens with reuse revocation, invitation-only registration without SMTP, and cryptographic `serverId` proofs across domain changes.
+- **Planner domain** — nested projects/subprojects, shared projects with per-member colors and notification toggles, subtasks, immutable comments, tags, priorities, colors, reminders, soft-delete trash with automatic cleanup, and full scheduled / after-completion recurrence with missed counters.
+- **Attachments** — normalized image uploads with automatic thumbnails, per-user storage quotas, and local volume or S3-compatible storage backend.
+- **Integrations (n8n & MCP)** — granular project-scoped tokens with per-permission control, OpenAPI 3.1 spec, SSRF-safe HMAC-SHA256 Webhooks, and 16 MCP tools over Streamable HTTP or `hina-mcp` stdio.
+- **Isolated Web Administration** — separate port (`17841`) with dedicated admin credentials, 2FA, RU/EN localization, server health, user quotas, session revocation, settings, and security audit log.
+
+---
+
+<details>
+<summary><h2>Configuration</h2></summary>
+
+| Variable | Purpose |
+|---|---|
+| `HINA_KEY` | Persistent 32-byte hex master key for encrypting TOTP seeds, push endpoints, and webhook secrets |
+| `DATABASE_URL` | PostgreSQL connection string (`hina_app` non-privileged role in proxy mode) |
+| `HINA_DATA_DIR` | Directory for local attachments and thumbnails (default `/data`) |
+| `HINA_STORAGE_BACKEND` | `local` (default) or `s3` |
+| `HINA_PUBLIC` / `HINA_PANEL` | Public API/MCP (`17840`) and Admin (`17841`) listen addresses |
+| `HINA_PUBLIC_HOST` / `HINA_PROXY_KEY` | Reverse-proxy host validation and shared proxy header secret |
+| `HINA_NTFY_ORIGIN` | Trusted HTTPS ntfy origin for UnifiedPush wake-ups |
+| `HINA_FIREBASE_CREDENTIALS` | Path to Google service account JSON for FCM wake-ups |
+
+</details>
+
+---
+
+## Installation & Usage
+
+### Architecture & Format Support
+
+| Architecture | Status |
+|---|---|
+| `linux/amd64` | ✅ |
+| `linux/arm64` | ✅ |
+
+### Release Scheme
+
+Manual releases publish tagged multi-architecture container images to GHCR and GitHub [Latest](https://github.com/yrmuq/hina-server/releases/latest) ([all releases](https://github.com/yrmuq/hina-server/releases)). Scheduled weekly patches run automatically for eligible dependency and security updates.
+
+### Docker / Self-Hosting
+
+Use [compose.yaml](compose.yaml) with a placeholder `.env` file (`APP_TAG` unset by default to follow stable releases; set `APP_TAG=vX.Y.Z` to pin a version). Update with `docker compose pull && docker compose up -d` — this follows stable releases including major versions by default.
+
+| Container Path | Purpose |
+|---|---|
+| `/data` | Persistent attachments and generated thumbnails |
+| `/var/lib/postgresql/data` | PostgreSQL database storage |
+
+Initialize the administrator account once via `docker compose run --rm --no-deps server bootstrap` with `HINA_ADMIN`, `HINA_ADMIN_PASSWORD`, and `HINA_ADMIN_TOTP`, then sign in on port `17841` to generate user invitations. See [docs/proxy-ru.md](docs/proxy-ru.md) and [docs/errors.md](docs/errors.md) for reverse-proxy setup and error codes.
 
 ---
 

@@ -1,6 +1,80 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Hina · Administration</title>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hina · Administration</title>
 <style>
-*{box-sizing:border-box}body{font:16px system-ui;background:#f2f5f9;color:#162037;margin:8vh auto;width:min(760px,92vw)}main{background:white;border-radius:20px;padding:32px;box-shadow:0 12px 64px #1620370e}h1{font-size:23px;margin-top:0}input,button{padding:12px;border-radius:8px;font:inherit;border:1px solid #dfe4ef;margin:5px 2px}input{width:100%}button{background:#374db6;color:white;cursor:pointer}article{border-top:1px solid #ddd;padding:12px 0}output{overflow-wrap:anywhere;display:block;margin:15px 0}button+button{background:#f1f3fc;color:#24316b}small{color:#697282}</style>
-<main><h1>Hina &nbsp; <small>Administration</small></h1>
-<form><input name="login" required placeholder="Administrator" autocomplete="username"><input name="password" type="password" required placeholder="Password" autocomplete="current-password"><input name="code" inputmode="numeric" pattern="[0-9]{6}" required placeholder="TOTP" autocomplete="one-time-code"><button>Sign in</button></form>
-<section hidden><button id="invite">New invitation · 24 h</button><button id="refresh">Refresh</button><button id="exit">Sign out</button><output></output><div></div></section><p role="alert"></p></main><script src="/app.js"></script></html>
+:root{--bg:#f2f5f9;--card:#ffffff;--ink:#162037;--muted:#647084;--border:#dfe4ef;--accent:#5947ba;--accent-soft:#efecff;--danger:#c23b45;--ok:#1f7a53}
+[data-theme="dark"]{--bg:#13151e;--card:#1c1f2c;--ink:#eef1f8;--muted:#9aa3b8;--border:#2e3346;--accent:#8a7cf0;--accent-soft:#2a2648;--danger:#e56b73;--ok:#47b881}
+*{box-sizing:border-box}
+body{font:15px/1.45 system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--ink);margin:0;padding:24px 16px}
+main{max-width:960px;margin:0 auto;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:24px;box-shadow:0 12px 48px #00000012}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:20px;border-bottom:1px solid var(--border);padding-bottom:14px}
+h1{font-size:22px;margin:0;display:flex;align-items:center;gap:10px}
+h2{font-size:17px;margin:20px 0 10px}
+.controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+input,select,button{padding:9px 12px;border-radius:8px;font:inherit;border:1px solid var(--border);background:var(--card);color:var(--ink)}
+button{background:var(--accent);color:#fff;border-color:transparent;cursor:pointer;font-weight:500}
+button.secondary{background:var(--accent-soft);color:var(--accent)}
+button.danger{background:var(--danger);color:#fff}
+button:disabled{opacity:.6;cursor:default}
+.login-box{max-width:400px;margin:32px auto;display:grid;gap:10px}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px}
+.tabs button{background:var(--bg);color:var(--ink);border:1px solid var(--border)}
+.tabs button.active{background:var(--accent);color:#fff;border-color:transparent}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:16px}
+.stat{background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:12px}
+.stat strong{display:block;font-size:20px;margin-top:4px}
+.stat span{font-size:12px;color:var(--muted)}
+.card-row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;border-top:1px solid var(--border);padding:10px 0}
+.meta{color:var(--muted);font-size:13px}
+.invite-box{background:var(--accent-soft);border:1px solid var(--accent);border-radius:10px;padding:12px;margin:12px 0;word-break:break-all;font-family:monospace}
+.settings-form{display:grid;gap:12px;max-width:440px}
+.settings-form label{display:grid;gap:4px;font-size:13px;color:var(--muted)}
+.alert{color:var(--danger);min-height:20px;margin:8px 0 0}
+.badge{display:inline-block;padding:2px 8px;border-radius:99px;font-size:12px;background:var(--accent-soft);color:var(--accent)}
+.badge.off{background:#00000015;color:var(--muted)}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1><span>Hina</span> <small class="meta" data-i18n="subtitle">Administration</small></h1>
+    <div class="controls">
+      <select id="langSelect" aria-label="Language">
+        <option value="auto">Auto</option>
+        <option value="en">English</option>
+        <option value="ru">Русский</option>
+      </select>
+      <select id="themeSelect" aria-label="Theme">
+        <option value="auto" data-i18n="theme_auto">System</option>
+        <option value="light" data-i18n="theme_light">Light</option>
+        <option value="dark" data-i18n="theme_dark">Dark</option>
+      </select>
+      <button id="exit" class="secondary" hidden data-i18n="sign_out">Sign out</button>
+    </div>
+  </header>
+
+  <form id="loginForm" class="login-box">
+    <input name="login" required placeholder="Administrator" autocomplete="username">
+    <input name="password" type="password" required placeholder="Password" autocomplete="current-password">
+    <input name="code" inputmode="numeric" pattern="[0-9]{6}" required placeholder="TOTP (6 digits)" autocomplete="one-time-code">
+    <button type="submit" data-i18n="sign_in">Sign in</button>
+  </form>
+
+  <section id="panel" hidden>
+    <div class="tabs" id="tabs"></div>
+    <div class="controls" style="margin-bottom:12px">
+      <button id="invite" data-i18n="new_invite">New invitation (24 h)</button>
+      <button id="refresh" class="secondary" data-i18n="refresh">Refresh</button>
+      <button id="purge" class="secondary" data-i18n="purge_trash">Purge expired trash</button>
+    </div>
+    <div id="inviteOut" class="invite-box" hidden></div>
+    <div id="view"></div>
+  </section>
+  <p id="alert" class="alert" role="alert"></p>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

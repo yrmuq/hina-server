@@ -1,0 +1,18 @@
+# Error Codes
+
+| Code | Meaning / Cause |
+|---|---|
+| `HINA-AUTH01` | Invalid, expired, or missing credentials, TOTP code, recovery code, or refresh token |
+| `HINA-AUTH02` | Authenticated actor lacks permission or project scope for the requested operation |
+| `HINA-DB01` | Unexpected PostgreSQL query or transaction error |
+| `HINA-DB02` | Unique constraint violation (duplicate login, project, or identifier) |
+| `HINA-NET01` | Blocked outbound URL (non-HTTPS, credentials in URL, or private/loopback/metadata IP via SSRF protection) |
+| `HINA-PUSH01` | Push wake delivery worker failed to claim or dispatch jobs from PostgreSQL |
+| `HINA-RATE01` | Rate limit or concurrency capacity exceeded (`HTTP 429`) |
+| `HINA-REQ01` | Malformed request payload, invalid field format, or schema validation failure |
+| `HINA-REQ02` | Requested resource was not found |
+| `HINA-REQ03` | Request exceeded server execution timeout |
+| `HINA-STOR01` | Upload, project count, task count, or storage quota limit exceeded |
+| `HINA-STOR02` | Attachment blob storage read/write failure on local disk or S3 backend |
+| `HINA-SYNC01` | Optimistic concurrency conflict, reused mutation key with different body, or already-advanced recurrence series |
+| `HINA-WH01` | Outgoing webhook delivery worker failed to claim or deliver queued events |

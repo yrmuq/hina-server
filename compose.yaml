@@ -17,7 +17,6 @@ services:
       retries: 20
   server:
     image: ghcr.io/yrmuq/hina-server:${APP_TAG:-latest}
-    build: .
     depends_on:
       db:
         condition: service_healthy
@@ -28,13 +27,19 @@ services:
     ports:
       - "${PUBLIC_BIND:-127.0.0.1}:${PUBLIC_PORT:-17840}:17840"
       - "127.0.0.1:${ADMIN_PORT:-17841}:17841"
+    volumes:
+      - data:/data
     environment:
       HINA_KEY: ${HINA_KEY:?set a persistent 32 byte hex key}
       DATABASE_URL: postgresql://hina_app:${APP_PASSWORD}@db/hina
+      HINA_DATA_DIR: /data
+      HINA_STORAGE_BACKEND: ${HINA_STORAGE_BACKEND:-local}
       HINA_PUBLISHED_BIND: ${PUBLIC_BIND:-127.0.0.1}
       HINA_PUBLIC_HOST: ${HINA_PUBLIC_HOST:-}
+      HINA_NTFY_ORIGIN: ${HINA_NTFY_ORIGIN:-}
       HINA_PROXY_KEY: ${HINA_PROXY_KEY:-}
       HINA_PUBLIC: 0.0.0.0:17840
       HINA_PANEL: 0.0.0.0:17841
 volumes:
   pg:
+  data:

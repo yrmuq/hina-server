@@ -1,8 +1,11 @@
-- src/main.rs mounts public and administrative Axum listeners and handles authentication through SQLx and PostgreSQL. src/schema.sql initializes storage.
-- src/tasks.rs checks project access and applies sync commands. src/api.rs uses the same path for automation and MCP.
-- src/media.rs stores images under project access control. src/bin/hina-mcp.rs provides stdio transport for the remote endpoint.
-- src/admin.html and src/admin.js implement invitation issuance and user session controls.
-- grant.py uses the public HTTPS API to issue scoped integration tokens and close the temporary session.
-- src/security.rs checks proxy headers, limits traffic and rotates native sessions. src/repeats.rs calculates missed dates and advances recurrences.
-- db-init.sh provisions the application role. configure-proxy.py prepares private NPM settings. docs/proxy-ru.md describes upgrades and the local recovery command.
-- tests/proxy.py runs an isolated TLS fixture and checks the generated Nginx locations when nginx is available.
+- `src/main.rs` mounts public (`17840`) and administrative (`17841`) Axum listeners, initializes `server_id`, HMAC/AES helpers, Argon2id + TOTP/recovery authentication, and SQLx/PostgreSQL startup migrations (`src/schema.sql`).
+- `src/errors.rs` maps all server failures to permanent `HINA-*` codes documented in `docs/errors.md`.
+- `src/tasks.rs` owns project CRUD, sharing, per-member notification preferences, synced user preferences, task validation, field-level sync merge, recurrence advancement, and `/api/v1/watch` long polling.
+- `src/repeats.rs` computes scheduled and after-completion recurrences, weekday/monthly rules, stop conditions, and missed-occurrence counters matching `docs/examples.json`.
+- `src/delta.rs` tracks transactional per-project clocks and computes delta snapshots. `src/details.rs` merges subtask trees and append-only comments.
+- `src/api.rs` serves granular integration token grants, OpenAPI 3.1, full REST API for n8n/bots, and 16 permission-gated MCP tools over Streamable HTTP. `src/bin/hina-mcp.rs` provides the stdio MCP bridge.
+- `src/media.rs` normalizes uploaded images, generates thumbnails, enforces quotas, and stores blobs via local disk or S3-compatible storage (`BlobStore`).
+- `src/webhooks.rs` validates SSRF-safe target URLs and dispatches HMAC-SHA256 signed webhook deliveries. `src/push.rs` dispatches ntfy/FCM wake hints filtered by per-project member preferences.
+- `src/security.rs` enforces proxy/rate/concurrency guards, refresh token rotation, domain-change identity proofs, recovery codes, session management, and session/trash cleanup workers.
+- `src/admin.rs`, `src/admin.html`, and `src/admin.js` implement the isolated localized administration console.
+- `db-init.sh` provisions the non-privileged `hina_app` role; `tests/smoke.py`, `tests/proxy.py`, `tests/ci-check.sh`, and `tests/image-smoke.sh` verify contracts, proxy/nginx TLS, and container isolation.

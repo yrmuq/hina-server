@@ -14,6 +14,12 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT USAGE,CREATE ON SCHEMA public TO hina_app;
 SELECT format('ALTER TABLE public.%I OWNER TO hina_app',tablename)
 FROM pg_tables WHERE schemaname='public' AND tableowner=current_user
-AND tablename IN ('accounts','sessions','refresh_tokens','security_events','login_limits','invitations','members','projects','tasks','receipts','events','images') \gexec
+AND tablename IN (
+  'accounts','server_settings','recovery_codes','sessions','device_proofs',
+  'refresh_tokens','security_events','login_limits','invitations','members',
+  'projects','user_preferences','tasks','receipts','events','images',
+  'project_clocks','task_changes','push_devices','push_wakes',
+  'webhooks','webhook_deliveries'
+) \gexec
 COMMIT;
 SQL
