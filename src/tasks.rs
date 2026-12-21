@@ -5,28 +5,24 @@ pub async fn project(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> 
     let mut tx = app.pool.begin().await?;
     if let Some(login) = v["share"].as_str() {
         let root = api::id(&v["project"])?;
-        let allowed:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE owner_id=$1 AND id=$2 AND root=id AND name NOT IN ('inbox','date'))").bind(a.uid).bind(root).fetch_one(&mut *tx).await?;
+        let allowed:bool=query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE owner_id=$1 AND id=$2 AND root=id AND name NOT IN ('inbox','date'))").bind(a.uid).bind(root).fetch_one(&mut *tx).await?;
         if !allowed {
             return Err(denied());
         }
-        let user: Uuid = sqlx::query_scalar(
-            "SELECT id FROM accounts WHERE login=$1 AND NOT admin AND NOT disabled",
-        )
-        .bind(login.to_ascii_lowercase())
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(invalid)?;
+        let user: Uuid =
+            query_scalar("SELECT id FROM accounts WHERE login=$1 AND NOT admin AND NOT disabled")
+                .bind(login.to_ascii_lowercase())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(invalid)?;
         let q = if v["remove"] == true {
             "DELETE FROM members WHERE project=$1 AND actor=$2"
         } else {
             "INSERT INTO members VALUES($1,$2) ON CONFLICT DO NOTHING"
         };
-        sqlx::query(q)
-            .bind(root)
-            .bind(user)
-            .execute(&mut *tx)
-            .await?;
+        query(q).bind(root).bind(user).execute(&mut *tx).await?;
         tx.commit().await?;
+        let _ = app.updates.send(root);
         return Ok(Json(json!({"ok":true})));
     }
     let id = api::id(&v["id"])?;
@@ -40,15 +36,22 @@ pub async fn project(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> 
         None
     };
     let root = if let Some(p) = parent {
-        sqlx::query_scalar("SELECT root FROM projects WHERE id=$1 AND owner_id=$2 AND name NOT IN ('inbox','date')").bind(p).bind(a.uid).fetch_optional(&mut *tx).await?.ok_or_else(denied)?
+        query_scalar("SELECT root FROM projects WHERE id=$1 AND owner_id=$2 AND name NOT IN ('inbox','date')").bind(p).bind(a.uid).fetch_optional(&mut *tx).await?.ok_or_else(denied)?
     } else {
         id
     };
+    let count: i64 = query_scalar("SELECT count(*) FROM projects WHERE owner_id=$1")
+        .bind(a.uid)
+        .fetch_one(&mut *tx)
+        .await?;
+    if count >= 2000 {
+        return Err(Error(StatusCode::PAYLOAD_TOO_LARGE, "projects"));
+    }
     let icon = v["icon"].as_str().unwrap_or("📂");
     if icon.len() > 128 {
         return Err(invalid());
     }
-    sqlx::query("INSERT INTO projects VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
+    query("INSERT INTO projects VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
         .bind(id)
         .bind(a.uid)
         .bind(name)
@@ -57,7 +60,7 @@ pub async fn project(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> 
         .bind(root)
         .execute(&mut *tx)
         .await?;
-    let same:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id=$1 AND owner_id=$2 AND name=$3 AND root=$4 AND parent IS NOT DISTINCT FROM $5)").bind(id).bind(a.uid).bind(name).bind(root).bind(parent).fetch_one(&mut *tx).await?;
+    let same:bool=query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id=$1 AND owner_id=$2 AND name=$3 AND root=$4 AND parent IS NOT DISTINCT FROM $5)").bind(id).bind(a.uid).bind(name).bind(root).bind(parent).fetch_one(&mut *tx).await?;
     if !same {
         return Err(denied());
     }
@@ -76,7 +79,7 @@ fn merge(old: &V, base: &V, edit: &V) -> Result<V> {
     for (k, v) in edit.as_object().ok_or_else(invalid)? {
         if matches!(
             k.as_str(),
-            "rev" | "by" | "updated" | "successor" | "completedAt" | "byName"
+            "rev" | "by" | "updated" | "successor" | "completedAt" | "byName" | "anchorDay"
         ) || v == &base[k]
         {
             continue;
@@ -109,6 +112,32 @@ fn merge(old: &V, base: &V, edit: &V) -> Result<V> {
             return Err(invalid());
         }
     }
+    if out.get("repeat").is_some_and(|p| {
+        !matches!(
+            p.as_str(),
+            Some("" | "daily" | "weekly" | "monthly" | "yearly")
+        )
+    }) {
+        return Err(invalid());
+    }
+    if let Some(items) = out.get("subtasks") {
+        let items = items.as_array().ok_or_else(invalid)?;
+        let mut ids = std::collections::HashSet::new();
+        if items.len() > 100 {
+            return Err(invalid());
+        }
+        for item in items {
+            if !ids.insert(api::id(&item["id"])?)
+                || !item["done"].is_boolean()
+                || !item["title"]
+                    .as_str()
+                    .is_some_and(|t| !t.trim().is_empty() && t.len() <= 1024)
+                || !item.as_object().is_some_and(|o| o.len() == 3)
+            {
+                return Err(invalid());
+            }
+        }
+    }
     for key in ["daily", "deleted", "done"] {
         if out.get(key).is_some_and(|v| !v.is_boolean()) {
             return Err(invalid());
@@ -116,6 +145,17 @@ fn merge(old: &V, base: &V, edit: &V) -> Result<V> {
     }
     if out["daily"] == true && out["day"].as_str().unwrap_or("").is_empty() {
         return Err(invalid());
+    }
+    if out["daily"] == true
+        && (out["day"] != old["day"]
+            || out["repeat"] != old["repeat"]
+            || !old["anchorDay"].is_number())
+    {
+        let day = out["day"]
+            .as_str()
+            .and_then(|d| d.parse::<chrono::NaiveDate>().ok())
+            .ok_or_else(invalid)?;
+        out["anchorDay"] = json!(chrono::Datelike::day(&day));
     }
     if let Some(time) = out["time"].as_str().filter(|t| !t.is_empty()) {
         chrono::NaiveTime::parse_from_str(time, "%H:%M").map_err(|_| invalid())?;
@@ -126,11 +166,13 @@ fn merge(old: &V, base: &V, edit: &V) -> Result<V> {
             return Err(invalid());
         }
         for image in images {
-            if image.get("local").is_some()
-                || !(image["url"]
-                    .as_str()
-                    .is_some_and(|u| u.starts_with("https://"))
-                    || api::id(&image["uploadId"]).is_ok())
+            if !image.as_object().is_some_and(|o| o.len() == 1)
+                || image.get("local").is_some()
+                || !(image["url"].as_str().is_some_and(|u| {
+                    url::Url::parse(u).is_ok_and(|v| {
+                        v.scheme() == "https" && v.username().is_empty() && v.password().is_none()
+                    })
+                }) || api::id(&image["uploadId"]).is_ok())
             {
                 return Err(invalid());
             }
@@ -145,6 +187,10 @@ fn merge(old: &V, base: &V, edit: &V) -> Result<V> {
 }
 pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
     let mut tx = app.pool.begin().await?;
+    query("SELECT actor FROM members WHERE actor=$1 FOR SHARE")
+        .bind(a.uid)
+        .execute(&mut *tx)
+        .await?;
     let changes = v["changes"].as_array().ok_or_else(invalid)?;
     if changes.len() > 256 {
         return Err(invalid());
@@ -157,17 +203,18 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         .as_ref()
         .map(|x| Uuid::parse_str(x).map_err(|_| invalid()))
         .transpose()?;
-    let projects:Vec<V>=sqlx::query_scalar(&format!("SELECT jsonb_build_object('id',id,'name',name,'icon',icon,'parent',parent,'root',root,'owner',owner_id,'shared',EXISTS(SELECT 1 FROM members WHERE project=p.root)) FROM projects p WHERE id IN ({ACCESS}) AND ($2::uuid IS NULL OR root=$2) ORDER BY name,id")).bind(a.uid).bind(scope).fetch_all(&mut *tx).await?;
+    let projects:Vec<V>=query_scalar(&format!("SELECT jsonb_build_object('id',id,'name',name,'icon',icon,'parent',parent,'root',root,'owner',owner_id,'shared',EXISTS(SELECT 1 FROM members WHERE project=p.root)) FROM projects p WHERE id IN ({ACCESS}) AND ($2::uuid IS NULL OR root=$2) ORDER BY name,id")).bind(a.uid).bind(scope).fetch_all(&mut *tx).await?;
     let allowed = |id: Uuid| projects.iter().any(|p| p["id"] == id.to_string());
     if scope.is_some() && projects.is_empty() {
         return Err(denied());
     }
+    let mut touched = std::collections::HashSet::new();
     for c in changes {
         let edit = &c["body"];
         let id = api::id(&edit["id"])?;
         let m = api::id(&c["mutation"])?;
         let d = digest(&c.to_string());
-        if sqlx::query("INSERT INTO receipts VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+        if query("INSERT INTO receipts VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
             .bind(a.uid)
             .bind(m)
             .bind(&d)
@@ -177,7 +224,7 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
             == 0
         {
             let prior: String =
-                sqlx::query_scalar("SELECT digest FROM receipts WHERE actor=$1 AND mutation=$2")
+                query_scalar("SELECT digest FROM receipts WHERE actor=$1 AND mutation=$2")
                     .bind(a.uid)
                     .bind(m)
                     .fetch_one(&mut *tx)
@@ -187,7 +234,7 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
             }
             continue;
         }
-        let row = sqlx::query("SELECT project,body,rev FROM tasks WHERE id=$1 FOR UPDATE")
+        let row = query("SELECT project,body,rev FROM tasks WHERE id=$1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
@@ -203,9 +250,87 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
             return Err(Error(StatusCode::CONFLICT, "conflict"));
         }
         let mut body = merge(&old, &c["base"], edit)?;
+        // Keep arbitrary extension keys out of stored task documents.
+        if body.as_object().unwrap().keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "id" | "project"
+                    | "title"
+                    | "priority"
+                    | "day"
+                    | "time"
+                    | "description"
+                    | "fileUrl"
+                    | "url"
+                    | "tags"
+                    | "offset"
+                    | "daily"
+                    | "repeat"
+                    | "anchorDay"
+                    | "images"
+                    | "deleted"
+                    | "done"
+                    | "color"
+                    | "subtasks"
+                    | "icsUid"
+                    | "rev"
+                    | "by"
+                    | "byName"
+                    | "completedAt"
+                    | "successor"
+                    | "dueDate"
+            )
+        }) {
+            return Err(invalid());
+        }
+        if let Some(offset) = body["offset"].as_str().filter(|s| !s.is_empty()) {
+            if !matches!(offset.parse::<u32>(), Ok(0..=5256000)) {
+                return Err(invalid());
+            }
+        }
+        if let Some(path) = body["fileUrl"].as_str() {
+            if path.contains("://")
+                && path
+                    .split_once("://")
+                    .unwrap()
+                    .1
+                    .split('/')
+                    .next()
+                    .is_some_and(|s| s.contains('@'))
+            {
+                return Err(invalid());
+            }
+        }
         let project = api::id(&body["project"])?;
         if !allowed(project) || api::id(&body["id"])? != id {
             return Err(denied());
+        }
+        if let Some(images) = body["images"].as_array() {
+            let uploads = images
+                .iter()
+                .filter(|img| img.get("uploadId").is_some())
+                .map(|img| api::id(&img["uploadId"]))
+                .collect::<Result<std::collections::HashSet<_>>>()?;
+            if !uploads.is_empty() {
+                let count: i64 =
+                    query_scalar("SELECT count(*) FROM images WHERE id=ANY($1) AND project=$2")
+                        .bind(uploads.iter().copied().collect::<Vec<_>>())
+                        .bind(project)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                if count != uploads.len() as i64 {
+                    return Err(denied());
+                }
+            }
+        }
+        if !old.is_null() && old["project"] != body["project"] {
+            let owners = projects
+                .iter()
+                .filter(|p| p["id"] == old["project"] || p["id"] == body["project"])
+                .all(|p| p["owner"] == a.uid.to_string());
+            if !owners {
+                return Err(denied());
+            }
         }
         if !old.is_null() && old == body {
             continue;
@@ -215,33 +340,31 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         }
         if body["done"] == true && old["done"] != true {
             body["by"] = json!(a.uid);
-            let name: String = sqlx::query_scalar("SELECT login FROM accounts WHERE id=$1")
+            let name: String = query_scalar("SELECT login FROM accounts WHERE id=$1")
                 .bind(a.uid)
                 .fetch_one(&mut *tx)
                 .await?;
             body["byName"] = json!(name);
             body["completedAt"] = json!(chrono::Utc::now().to_rfc3339());
             if body["daily"] == true && body["deleted"] != true {
-                let first = body["day"]
-                    .as_str()
-                    .ok_or_else(invalid)?
-                    .parse::<chrono::NaiveDate>()
-                    .map_err(|_| invalid())?;
-                let next = first
-                    .max(chrono::Utc::now().date_naive())
-                    .succ_opt()
-                    .ok_or_else(invalid)?;
+                let next =
+                    repeats::next(&body, chrono::Utc::now().date_naive()).ok_or_else(invalid)?;
                 let child = Uuid::new_v4();
                 let mut successor = body.clone();
                 for k in ["by", "byName", "completedAt", "successor"] {
                     successor[k] = V::Null
                 }
                 successor["done"] = json!(false);
+                if let Some(children) = successor["subtasks"].as_array_mut() {
+                    for item in children {
+                        item["done"] = json!(false)
+                    }
+                }
                 successor["day"] = json!(next.to_string());
                 successor["id"] = json!(child);
                 successor["rev"] = json!(1);
                 body["successor"] = json!(child);
-                sqlx::query("INSERT INTO tasks(id,project,body) VALUES($1,$2,$3)")
+                query("INSERT INTO tasks(id,project,body) VALUES($1,$2,$3)")
                     .bind(child)
                     .bind(project)
                     .bind(successor)
@@ -255,19 +378,24 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         }
         body["rev"] = json!(rev + 1);
         if rev == 0 {
-            sqlx::query("INSERT INTO tasks(id,project,body) VALUES($1,$2,$3)")
+            query("INSERT INTO tasks(id,project,body) VALUES($1,$2,$3)")
                 .bind(id)
                 .bind(project)
                 .bind(&body)
                 .execute(&mut *tx)
                 .await?;
         } else {
-            sqlx::query("UPDATE tasks SET project=$2,body=$3,rev=rev+1,updated=now() WHERE id=$1")
+            query("UPDATE tasks SET project=$2,body=$3,rev=rev+1,updated=now() WHERE id=$1")
                 .bind(id)
                 .bind(project)
                 .bind(&body)
                 .execute(&mut *tx)
                 .await?;
+        }
+        for p in &projects {
+            if p["id"] == body["project"] || p["id"] == old["project"] {
+                touched.insert(api::id(&p["root"])?);
+            }
         }
         let action = if body["deleted"] == true {
             "trash"
@@ -278,7 +406,7 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         } else {
             "edit"
         };
-        sqlx::query("INSERT INTO events(project,actor,task,action) VALUES($1,$2,$3,$4)")
+        query("INSERT INTO events(project,actor,task,action) VALUES($1,$2,$3,$4)")
             .bind(project)
             .bind(a.uid)
             .bind(id)
@@ -290,15 +418,22 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         .iter()
         .map(|p| api::id(&p["id"]))
         .collect::<Result<Vec<_>>>()?;
+    let cursor: i64 = query_scalar("SELECT coalesce(max(seq),0) FROM events WHERE project=ANY($1)")
+        .bind(&ids)
+        .fetch_one(&mut *tx)
+        .await?;
     let tasks: Vec<V> =
-        sqlx::query_scalar("SELECT body FROM tasks WHERE project=ANY($1) ORDER BY updated DESC,id")
+        query_scalar("SELECT body FROM tasks WHERE project=ANY($1) ORDER BY updated DESC,id")
             .bind(&ids)
             .fetch_all(&mut *tx)
             .await?;
-    let events:Vec<V>=sqlx::query_scalar("SELECT jsonb_build_object('id',seq,'actor',login,'task',task,'action',action) FROM events JOIN accounts ON actor=id WHERE project=ANY($1) AND actor!=$2 ORDER BY seq DESC LIMIT 50").bind(ids).bind(a.uid).fetch_all(&mut *tx).await?;
+    let events:Vec<V>=query_scalar("SELECT jsonb_build_object('id',seq,'actor',login,'task',task,'action',action) FROM events JOIN accounts ON actor=id WHERE project=ANY($1) AND actor!=$2 ORDER BY seq DESC LIMIT 50").bind(ids).bind(a.uid).fetch_all(&mut *tx).await?;
     tx.commit().await?;
+    for root in touched {
+        let _ = app.updates.send(root);
+    }
     Ok(Json(
-        json!({"projects":projects,"tasks":tasks,"events":events}),
+        json!({"projects":projects,"tasks":tasks,"events":events,"cursor":cursor}),
     ))
 }
 #[cfg(test)]
@@ -339,4 +474,31 @@ mod tests {
             .is_err()
         )
     }
+}
+
+// A wake-up carries no task data. The subsequent pull rechecks authorization.
+pub async fn watch(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> Reply {
+    let a = auth(&app, &h, "native").await?;
+    let mut rx = app.updates.subscribe();
+    let roots: Vec<Uuid> = query_scalar(&format!(
+        "SELECT DISTINCT root FROM projects WHERE id IN ({ACCESS})"
+    ))
+    .bind(a.uid)
+    .fetch_all(&app.pool)
+    .await?;
+    let current:i64=query_scalar("SELECT coalesce(max(seq),0) FROM events WHERE project IN (SELECT id FROM projects WHERE root=ANY($1))").bind(&roots).fetch_one(&app.pool).await?;
+    if v["cursor"] != current {
+        return Ok(Json(json!({"changed":true})));
+    }
+    let wait = async {
+        while let Ok(root) = rx.recv().await {
+            if roots.contains(&root) {
+                break;
+            }
+        }
+    };
+    let changed = tokio::time::timeout(std::time::Duration::from_secs(12), wait)
+        .await
+        .is_ok();
+    Ok(Json(json!({"changed":changed})))
 }

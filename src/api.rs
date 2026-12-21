@@ -5,11 +5,14 @@ pub fn id(v: &V) -> Result<Uuid> {
 pub async fn grants(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> Reply {
     let a = auth(&app, &h, "native").await?;
     if v["revoke"] == true {
-        sqlx::query("DELETE FROM sessions WHERE actor=$1 AND kind IN ('api','mcp')")
+        query("DELETE FROM sessions WHERE actor=$1 AND kind IN ('api','mcp')")
             .bind(a.uid)
             .execute(&app.pool)
             .await?;
         return Ok(Json(json!({"revoked":true})));
+    }
+    if !a.fresh {
+        return Err(Error(StatusCode::FORBIDDEN, "login_required"));
     }
     let kind = v["kind"].as_str().ok_or_else(invalid)?;
     if !matches!(kind, "api" | "mcp") {
@@ -17,8 +20,17 @@ pub async fn grants(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
     }
     let root = id(&v["project"])?;
     let key = token();
-    if sqlx::query("INSERT INTO sessions(digest,actor,expires,kind,scope,writable) SELECT $1,$2,now()+interval '30 days',$3,$4,$5 FROM projects WHERE id=$6 AND root=id AND owner_id=$2").bind(digest(&key)).bind(a.uid).bind(kind).bind(root.to_string()).bind(v["write"]==true).bind(root).execute(&app.pool).await?.rows_affected()!=1{return Err(denied())}
-    Ok(Json(json!({"token":key})))
+    let family = Uuid::new_v4();
+    let mut tx = app.pool.begin().await?;
+    query("SELECT id FROM accounts WHERE id=$1 AND NOT disabled FOR UPDATE")
+        .bind(a.uid)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(denied)?;
+    if query("INSERT INTO sessions(digest,actor,expires,kind,scope,writable,family) SELECT $1,$2,now()+interval '30 days',$3,$4,$5,$7 FROM projects WHERE id=$6 AND root=id AND owner_id=$2 AND EXISTS(SELECT FROM sessions WHERE family=$8 AND expires>now())").bind(digest(&key)).bind(a.uid).bind(kind).bind(root.to_string()).bind(v["write"]==true).bind(root).bind(family).bind(a.family).execute(&mut *tx).await?.rows_affected()!=1{return Err(denied())}
+    security::audit(&mut tx, a.uid, kind, Some(family)).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"token":key,"id":family})))
 }
 pub async fn list(State(app): State<App>, h: HeaderMap) -> Reply {
     let a = auth(&app, &h, "api").await?;
@@ -30,6 +42,9 @@ async fn add(app: &App, a: &Auth, mut body: V, key: Uuid) -> Reply {
     }
     if body["project"].is_null() {
         body["project"] = json!(a.scope)
+    }
+    if let Some(p) = body.get("repeat") {
+        body["daily"] = json!(p != "")
     }
     body["id"] = json!(key);
     if let Some(day) = body.get("dueDate") {
@@ -76,8 +91,28 @@ pub async fn mcp(
                 json!({"name":"list_tasks","description":"Read tasks in the authorized project","inputSchema":{"type":"object","properties":{}}}),
             ];
             if a.write {
-                tools.push(json!({"name":"update_task","description":"Update one task at the specified revision","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"rev":{"type":"integer"},"title":{"type":"string"},"done":{"type":"boolean"},"day":{"type":"string"},"priority":{"type":"integer"}},"required":["id","rev"],"additionalProperties":false}}));
-                tools.push(json!({"name":"create_task","description":"Create a task","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"day":{"type":"string"},"priority":{"type":"integer"}},"required":["title"],"additionalProperties":false}}))
+                for (name, required) in [
+                    ("create_task", json!(["title"])),
+                    ("update_task", json!(["id", "rev"])),
+                ] {
+                    let mut fields = json!({
+                        "title":{"type":"string"},"day":{"type":"string"},"time":{"type":"string"},
+                        "priority":{"type":"integer","minimum":1,"maximum":4},"description":{"type":"string"},
+                        "tags":{"type":"string"},"url":{"type":"string"},"fileUrl":{"type":"string"},
+                        "color":{"type":"string"},"offset":{"type":"string"},"daily":{"type":"boolean"},
+                        "repeat":{"enum":["","daily","weekly","monthly","yearly"]},
+                        "images":{"type":"array","maxItems":100,"items":{"type":"object","properties":{"url":{"type":"string"},"uploadId":{"type":"string"}}}},
+                        "subtasks":{"type":"array","maxItems":100,"items":{"type":"object","required":["id","title","done"],"properties":{"id":{"type":"string","format":"uuid"},"title":{"type":"string"},"done":{"type":"boolean"}}}},
+                        "done":{"type":"boolean"}
+                    });
+                    if name == "update_task" {
+                        fields["id"] = json!({"type":"string"});
+                        fields["rev"] = json!({"type":"integer"})
+                    } else {
+                        fields["project"] = json!({"type":"string","format":"uuid"})
+                    }
+                    tools.push(json!({"name":name,"description":"Write one task in the authorized project. A nonempty repeat sets the recurrence. Use day YYYY-MM-DD, time HH:mm, offset in minutes.","inputSchema":{"type":"object","properties":fields,"required":required,"additionalProperties":false}}))
+                }
             }
             json!({"tools":tools})
         }
@@ -87,12 +122,7 @@ pub async fn mcp(
                 Some("list_tasks") => tasks::run(&app, &a, &json!({"changes":[]})).await?.0,
                 Some("update_task") if a.write => update(&app, &a, id(&args["id"])?, args).await?.0,
                 Some("create_task") if a.write => {
-                    let mut b = json!({"title":args["title"]});
-                    for field in ["day", "priority"] {
-                        if let Some(value) = args.get(field) {
-                            b[field] = value.clone()
-                        }
-                    }
+                    let b = args.clone();
                     add(&app, &a, b, Uuid::new_v4()).await?.0
                 }
                 _ => return Err(denied()),
@@ -135,10 +165,15 @@ async fn update(app: &App, a: &Auth, task: Uuid, patch: &V) -> Reply {
         "tags",
         "daily",
         "offset",
+        "repeat",
+        "subtasks",
     ] {
         if let Some(value) = patch.get(k) {
             edit[k] = value.clone()
         }
+    }
+    if let Some(p) = patch.get("repeat") {
+        edit["daily"] = json!(p != "")
     }
     let changed = tasks::run(
         app,

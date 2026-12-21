@@ -3,3 +3,6 @@
 - src/media.rs stores images under project access control. src/bin/hina-mcp.rs provides stdio transport for the remote endpoint.
 - src/admin.html and src/admin.js implement invitation issuance and user session controls.
 - grant.py uses the public HTTPS API to issue scoped integration tokens and close the temporary session.
+- src/security.rs checks proxy headers, limits traffic and rotates native sessions. src/repeats.rs calculates missed dates and advances recurrences.
+- db-init.sh provisions the application role. configure-proxy.py prepares private NPM settings. docs/proxy-ru.md describes upgrades and the local recovery command.
+- tests/proxy.py runs an isolated TLS fixture and checks the generated Nginx locations when nginx is available.

@@ -29,7 +29,7 @@ read -r -p 'Type yes once enrolled: ' confirm
 set -C
 db=$(openssl rand -hex 32)
 key=$(openssl rand -hex 32)
-printf 'APP_TAG=local-dev\nDB_PASSWORD=%s\nHINA_KEY=%s\n' "$db" "$key" > .env
+printf 'APP_TAG=local-dev\nDB_PASSWORD=%s\nHINA_KEY=%s\nAPP_PASSWORD=%s\n' "$db" "$key" "$(openssl rand -hex 32)" > .env
 chmod 600 .env
 unset db key
 docker compose build server

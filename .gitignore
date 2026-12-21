@@ -3,3 +3,6 @@
 /.gradle
 /local.properties
 .env
+
+__pycache__/
+npm-private.conf

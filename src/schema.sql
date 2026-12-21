@@ -22,3 +22,27 @@ CREATE TABLE IF NOT EXISTS images(
  id uuid PRIMARY KEY, actor uuid REFERENCES accounts, project uuid REFERENCES projects,
  mime text NOT NULL, content bytea NOT NULL, created timestamptz NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS image_project ON images(project);
+
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS family uuid;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS issued timestamptz NOT NULL DEFAULT now();
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS label text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS session_family ON sessions(family);
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+ digest text PRIMARY KEY, actor uuid REFERENCES accounts NOT NULL, family uuid NOT NULL,
+ issued timestamptz NOT NULL, expires timestamptz NOT NULL, used boolean NOT NULL DEFAULT false,
+ label text NOT NULL);
+CREATE INDEX IF NOT EXISTS refresh_actor ON refresh_tokens(actor);
+CREATE INDEX IF NOT EXISTS refresh_family ON refresh_tokens(family);
+CREATE TABLE IF NOT EXISTS security_events (
+ seq bigserial PRIMARY KEY, created timestamptz DEFAULT now(), actor uuid, action text NOT NULL, subject uuid);
+CREATE INDEX IF NOT EXISTS audit_time ON security_events(created);
+CREATE TABLE IF NOT EXISTS login_limits (
+ bucket text PRIMARY KEY, started timestamptz NOT NULL, attempts integer NOT NULL);
+CREATE INDEX IF NOT EXISTS recent_tasks ON tasks(project,updated DESC);
+CREATE INDEX IF NOT EXISTS by_membership ON members(actor,project);
+CREATE INDEX IF NOT EXISTS by_image_owner ON images(actor);
+CREATE INDEX IF NOT EXISTS recent_events ON events(project,seq DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS single_admin ON accounts(admin) WHERE admin;
+-- Retire legacy bearer sessions without a rotation family.
+DELETE FROM sessions WHERE family IS NULL AND kind='native';
+UPDATE sessions SET family=gen_random_uuid() WHERE family IS NULL AND kind IN ('api','mcp');

@@ -3,13 +3,15 @@ services:
     image: postgres:17.12@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a
     restart: unless-stopped
     environment:
+      APP_PASSWORD: ${APP_PASSWORD:?set a separate random application password}
       POSTGRES_DB: hina
       POSTGRES_USER: hina
       POSTGRES_PASSWORD: ${DB_PASSWORD:?set a random hexadecimal DB_PASSWORD}
     volumes:
+      - ./db-init.sh:/docker-entrypoint-initdb.d/10-hina.sh:ro
       - pg:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "hina"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "hina"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -25,10 +27,13 @@ services:
     security_opt: [no-new-privileges:true]
     ports:
       - "${PUBLIC_BIND:-127.0.0.1}:${PUBLIC_PORT:-17840}:17840"
-      - "${ADMIN_BIND:-127.0.0.1}:${ADMIN_PORT:-17841}:17841"
+      - "127.0.0.1:${ADMIN_PORT:-17841}:17841"
     environment:
       HINA_KEY: ${HINA_KEY:?set a persistent 32 byte hex key}
-      DATABASE_URL: postgresql://hina:${DB_PASSWORD}@db/hina
+      DATABASE_URL: postgresql://hina_app:${APP_PASSWORD}@db/hina
+      HINA_PUBLISHED_BIND: ${PUBLIC_BIND:-127.0.0.1}
+      HINA_PUBLIC_HOST: ${HINA_PUBLIC_HOST:-}
+      HINA_PROXY_KEY: ${HINA_PROXY_KEY:-}
       HINA_PUBLIC: 0.0.0.0:17840
       HINA_PANEL: 0.0.0.0:17841
 volumes:

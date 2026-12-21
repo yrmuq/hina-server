@@ -1,3 +1,4 @@
+mod repeats;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
 use axum::{
@@ -11,25 +12,29 @@ use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
+use sqlx_core::{query::query, query_scalar::query_scalar, raw_sql::raw_sql, row::Row};
+use sqlx_postgres::PgPool;
 use std::{collections::HashMap, env, sync::Arc, time::Instant};
 use tokio::sync::{Mutex, Semaphore};
 use totp_rs::{Algorithm, Secret, TOTP};
 use uuid::Uuid;
 mod api;
 mod media;
+mod security;
 mod tasks;
 
 #[derive(Clone)]
 struct App {
     pool: PgPool,
     key: Aes256Gcm,
-    attempts: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
+    dummy: String,
+    decoders: Arc<Semaphore>,
+    updates: tokio::sync::broadcast::Sender<Uuid>,
     capacity: Arc<Semaphore>,
 }
 struct Error(StatusCode, &'static str);
-impl From<sqlx::Error> for Error {
-    fn from(e: sqlx::Error) -> Self {
+impl From<sqlx_core::error::Error> for Error {
+    fn from(e: sqlx_core::error::Error) -> Self {
         if e.as_database_error()
             .is_some_and(|x| x.is_unique_violation())
         {
@@ -113,6 +118,7 @@ struct Credentials {
     code: String,
     invite: Option<String>,
     secret: Option<String>,
+    device: Option<String>,
 }
 async fn authenticate(app: App, c: Credentials, admin: bool) -> Reply {
     let login = c.login.trim().to_ascii_lowercase();
@@ -124,24 +130,22 @@ async fn authenticate(app: App, c: Credentials, admin: bool) -> Reply {
         return Err(invalid());
     }
     let _slot = app.capacity.try_acquire().map_err(|_| busy())?;
+    let label = c.device.as_deref().unwrap_or("Hina");
+    if label.len() > 80
+        || label.chars().any(char::is_control)
+        || c.password.len() > 256
+        || c.code.len() != 6
+        || !c.code.bytes().all(|b| b.is_ascii_digit())
     {
-        let mut map = app.attempts.lock().await;
-        map.retain(|_, v| v.0.elapsed().as_secs() < 60);
-        if map.len() > 2000 {
-            return Err(busy());
-        }
-        let attempts = map.entry(login.clone()).or_insert((Instant::now(), 0));
-        attempts.1 += 1;
-        if attempts.1 > 8 {
-            return Err(busy());
-        }
+        return Err(invalid());
     }
+    security::limit(&app.pool, &format!("login:{admin}:{login}"), 8).await?;
     let mut tx = app.pool.begin().await?;
     let uid = if let Some(invite) = c.invite {
         if admin {
             return Err(denied());
         }
-        if sqlx::query("DELETE FROM invitations WHERE digest=$1 AND expires>now()")
+        if query("DELETE FROM invitations WHERE digest=$1 AND expires>now()")
             .bind(digest(&invite))
             .execute(&mut *tx)
             .await?
@@ -156,18 +160,16 @@ async fn authenticate(app: App, c: Credentials, admin: bool) -> Reply {
         }
         let step = verify(secret.clone(), &c.code)?;
         let id = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO accounts(id,login,password,secret,last_step) VALUES($1,$2,$3,$4,$5)",
-        )
-        .bind(id)
-        .bind(&login)
-        .bind(hash(c.password).await?)
-        .bind(seal(&app, &secret)?)
-        .bind(step)
-        .execute(&mut *tx)
-        .await?;
+        query("INSERT INTO accounts(id,login,password,secret,last_step) VALUES($1,$2,$3,$4,$5)")
+            .bind(id)
+            .bind(&login)
+            .bind(hash(c.password).await?)
+            .bind(seal(&app, &secret)?)
+            .bind(step)
+            .execute(&mut *tx)
+            .await?;
         for name in ["inbox", "date"] {
-            sqlx::query("INSERT INTO projects(id,owner_id,name,icon,root) VALUES($1,$2,$3,'',$1)")
+            query("INSERT INTO projects(id,owner_id,name,icon,root) VALUES($1,$2,$3,'',$1)")
                 .bind(Uuid::new_v4())
                 .bind(id)
                 .bind(name)
@@ -176,16 +178,17 @@ async fn authenticate(app: App, c: Credentials, admin: bool) -> Reply {
         }
         id
     } else {
-        let row = sqlx::query(
+        let row = query(
             "SELECT id,password,secret FROM accounts WHERE login=$1 AND admin=$2 AND NOT disabled",
         )
         .bind(&login)
         .bind(admin)
         .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(unauthorized)?;
-        let id: Uuid = row.get("id");
-        let pw: String = row.get("password");
+        .await?;
+        let pw: String = row
+            .as_ref()
+            .map(|r| r.get("password"))
+            .unwrap_or_else(|| app.dummy.clone());
         let valid = tokio::task::spawn_blocking(move || {
             PasswordHash::new(&pw).is_ok_and(|ph| {
                 Argon2::default()
@@ -198,6 +201,8 @@ async fn authenticate(app: App, c: Credentials, admin: bool) -> Reply {
         if !valid {
             return Err(unauthorized());
         }
+        let row = row.ok_or_else(unauthorized)?;
+        let id: Uuid = row.get("id");
         let blob: Vec<u8> = row.get("secret");
         if blob.len() < 28 {
             return Err(unauthorized());
@@ -207,29 +212,29 @@ async fn authenticate(app: App, c: Credentials, admin: bool) -> Reply {
             .decrypt(Nonce::from_slice(&blob[..12]), &blob[12..])
             .map_err(|_| unauthorized())?;
         let step = verify(String::from_utf8(secret).map_err(|_| invalid())?, &c.code)?;
-        if sqlx::query(
-            "UPDATE accounts SET last_step=$2 WHERE id=$1 AND last_step<$2 AND NOT disabled",
-        )
-        .bind(id)
-        .bind(step)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
+        if query("UPDATE accounts SET last_step=$2 WHERE id=$1 AND last_step<$2 AND NOT disabled")
+            .bind(id)
+            .bind(step)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
             != 1
         {
             return Err(unauthorized());
         }
         id
     };
-    let t = token();
-    sqlx::query("INSERT INTO sessions(digest,actor,expires,kind,writable) VALUES($1,$2,now()+$3*interval '1 second',$4,true)").bind(digest(&t)).bind(uid).bind(if admin{900f64}else{604800f64}).bind(if admin{"admin"}else{"native"}).execute(&mut *tx).await?;
+    let mut result = security::issue(&mut tx, uid, admin, label, None).await?;
+    result["login"] = json!(login);
     tx.commit().await?;
-    Ok(Json(json!({"token":t,"id":uid,"login":login})))
+    Ok(Json(result))
 }
 struct Auth {
     uid: Uuid,
     scope: Option<String>,
     write: bool,
+    family: Option<Uuid>,
+    fresh: bool,
 }
 async fn auth(app: &App, h: &HeaderMap, realm: &str) -> Result<Auth> {
     let t = h
@@ -237,7 +242,7 @@ async fn auth(app: &App, h: &HeaderMap, realm: &str) -> Result<Auth> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or_else(unauthorized)?;
-    let r=sqlx::query("SELECT actor,kind,scope,writable FROM sessions JOIN accounts ON actor=id WHERE digest=$1 AND expires>now() AND NOT disabled AND admin=$2").bind(digest(t)).bind(realm=="admin").fetch_optional(&app.pool).await?.ok_or_else(unauthorized)?;
+    let r=query("SELECT actor,kind,scope,writable,family,issued>now()-interval '5 minutes' AS fresh FROM sessions JOIN accounts ON actor=id WHERE digest=$1 AND expires>now() AND NOT disabled AND admin=$2").bind(digest(t)).bind(realm=="admin").fetch_optional(&app.pool).await?.ok_or_else(unauthorized)?;
     let kind: String = r.get("kind");
     if kind != realm {
         return Err(denied());
@@ -246,26 +251,27 @@ async fn auth(app: &App, h: &HeaderMap, realm: &str) -> Result<Auth> {
         uid: r.get("actor"),
         scope: r.get("scope"),
         write: r.get("writable"),
+        family: r.get("family"),
+        fresh: r.get("fresh"),
     })
 }
 async fn logout(State(app): State<App>, h: HeaderMap) -> Reply {
-    auth(&app, &h, "native").await?;
-    let token = h["authorization"]
-        .to_str()
-        .map_err(|_| unauthorized())?
-        .strip_prefix("Bearer ")
-        .ok_or_else(unauthorized)?;
-    sqlx::query("DELETE FROM sessions WHERE digest=$1")
-        .bind(digest(token))
-        .execute(&app.pool)
+    let a = auth(&app, &h, "native").await?;
+    let mut tx = app.pool.begin().await?;
+    query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(a.uid)
+        .execute(&mut *tx)
         .await?;
+    security::revoke(&mut tx, a.family.ok_or_else(unauthorized)?).await?;
+    security::audit(&mut tx, a.uid, "logout", a.family).await?;
+    tx.commit().await?;
     Ok(Json(json!({"ok":true})))
 }
 async fn admin(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> Reply {
-    auth(&app, &h, "admin").await?;
+    let operator = auth(&app, &h, "admin").await?.uid;
     match v["action"].as_str() {
         Some("logout") => {
-            sqlx::query("DELETE FROM sessions WHERE digest=$1")
+            query("DELETE FROM sessions WHERE digest=$1")
                 .bind(digest(
                     h["authorization"]
                         .to_str()
@@ -278,49 +284,74 @@ async fn admin(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> Reply 
         }
         Some("invite") => {
             let t = token();
-            sqlx::query("INSERT INTO invitations VALUES($1,now()+interval '24 hours')")
+            let mut tx = app.pool.begin().await?;
+            query("INSERT INTO invitations VALUES($1,now()+interval '24 hours')")
                 .bind(digest(&t))
-                .execute(&app.pool)
+                .execute(&mut *tx)
                 .await?;
+            security::audit(&mut tx, operator, "invite", None).await?;
+            tx.commit().await?;
             return Ok(Json(json!({"invite":t})));
         }
         Some("disable" | "enable" | "revoke") => {
             let id = api::id(&v["id"])?;
             let mut tx = app.pool.begin().await?;
+            query("SELECT id FROM accounts WHERE id=$1 AND NOT admin FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(denied)?;
+            security::audit(&mut tx, operator, v["action"].as_str().unwrap(), Some(id)).await?;
+            query("DELETE FROM refresh_tokens WHERE actor=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
             if v["action"] != "revoke" {
-                sqlx::query("UPDATE accounts SET disabled=$2 WHERE id=$1 AND NOT admin")
+                query("UPDATE accounts SET disabled=$2 WHERE id=$1 AND NOT admin")
                     .bind(id)
                     .bind(v["action"] == "disable")
                     .execute(&mut *tx)
                     .await?;
             }
-            sqlx::query("DELETE FROM sessions WHERE actor=$1 AND kind!='admin'")
+            query("DELETE FROM sessions WHERE actor=$1 AND kind!='admin'")
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
         }
+        Some("revoke_device") => {
+            let family = api::id(&v["id"])?;
+            let mut tx = app.pool.begin().await?;
+            query("SELECT id FROM accounts WHERE NOT admin AND id IN (SELECT actor FROM refresh_tokens WHERE family=$1 UNION SELECT actor FROM sessions WHERE family=$1) FOR UPDATE").bind(family).fetch_optional(&mut *tx).await?.ok_or_else(denied)?;
+            security::revoke(&mut tx, family).await?;
+            security::audit(&mut tx, operator, "revoke_device", Some(family)).await?;
+            tx.commit().await?;
+        }
         Some("list") => (),
         _ => return Err(invalid()),
     }
-    let rows:Vec<V>=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'login',login,'disabled',disabled,'sessions',(SELECT count(*) FROM sessions WHERE actor=id AND expires>now())) FROM accounts WHERE NOT admin ORDER BY login").fetch_all(&app.pool).await?;
-    Ok(Json(json!({"users":rows})))
+    let rows:Vec<V>=query_scalar("SELECT jsonb_build_object('id',id,'login',login,'disabled',disabled,'sessions',(SELECT count(*) FROM sessions WHERE actor=id AND expires>now())) FROM accounts WHERE NOT admin ORDER BY login").fetch_all(&app.pool).await?;
+    let devices:Vec<V>=query_scalar("SELECT jsonb_build_object('id',family,'login',login,'label',label,'kind',kind,'expires',expires,'scope',scope,'write',writable) FROM (SELECT family,actor,label,'native' AS kind,expires,NULL AS scope,true AS writable FROM refresh_tokens WHERE NOT used UNION ALL SELECT family,actor,label,kind,expires,scope,writable FROM sessions WHERE kind IN ('api','mcp')) d JOIN accounts ON actor=id WHERE expires>now() ORDER BY login,expires").fetch_all(&app.pool).await?;
+    let log:Vec<V>=query_scalar("SELECT jsonb_build_object('date',created,'actor',login,'action',action,'subject',subject) FROM security_events LEFT JOIN accounts ON actor=id ORDER BY seq DESC LIMIT 50").fetch_all(&app.pool).await?;
+    Ok(Json(json!({"users":rows,"devices":devices,"log":log})))
 }
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let pool = PgPool::connect(&env::var("DATABASE_URL")?).await?;
-    sqlx::raw_sql(include_str!("schema.sql"))
-        .execute(&pool)
-        .await?;
+    let proxy = security::proxy_config(&pool).await?;
+    raw_sql(include_str!("schema.sql")).execute(&pool).await?;
     let key = Aes256Gcm::new_from_slice(&hex::decode(env::var("HINA_KEY")?)?)
         .map_err(|_| "HINA_KEY must have 32 bytes")?;
     let app = App {
         pool,
         key,
-        attempts: Default::default(),
+        dummy: hash(token()).await.map_err(|_| "password hashing failed")?,
+        decoders: Arc::new(Semaphore::new(2)),
+        updates: tokio::sync::broadcast::channel(2048).0,
         capacity: Arc::new(Semaphore::new(4)),
     };
-    if env::args().nth(1).as_deref() == Some("bootstrap") {
+    let command = env::args().nth(1);
+    if matches!(command.as_deref(), Some("bootstrap" | "reset-admin")) {
         let login = env::var("HINA_ADMIN")?.to_ascii_lowercase();
         if !(2..=64).contains(&login.len())
             || !login
@@ -339,16 +370,45 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let pw = hash(env::var("HINA_ADMIN_PASSWORD")?)
             .await
             .map_err(|_| "Password length 12..256 bytes")?;
-        sqlx::query("INSERT INTO accounts(id,login,password,secret,admin) SELECT $1,$2,$3,$4,true WHERE NOT EXISTS(SELECT 1 FROM accounts WHERE admin)").bind(Uuid::new_v4()).bind(login).bind(pw).bind(seal(&app,&secret).map_err(|_|"secret")?).execute(&app.pool).await?;
+        if command.as_deref() == Some("reset-admin") {
+            let mut tx = app.pool.begin().await?;
+            let admin:Uuid=query_scalar("UPDATE accounts SET password=$2,secret=$3,last_step=0 WHERE login=$1 AND admin RETURNING id")
+                .bind(login).bind(pw).bind(seal(&app,&secret).map_err(|_|"secret")?).fetch_one(&mut *tx).await?;
+            query("DELETE FROM sessions WHERE actor=$1")
+                .bind(admin)
+                .execute(&mut *tx)
+                .await?;
+            query("DELETE FROM invitations").execute(&mut *tx).await?;
+            security::audit(&mut tx, admin, "admin_reset", None)
+                .await
+                .map_err(|_| "audit failed")?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        query("INSERT INTO accounts(id,login,password,secret,admin) SELECT $1,$2,$3,$4,true WHERE NOT EXISTS(SELECT 1 FROM accounts WHERE admin)").bind(Uuid::new_v4()).bind(login).bind(pw).bind(seal(&app,&secret).map_err(|_|"secret")?).execute(&app.pool).await?;
         return Ok(());
     }
+    if command.is_some() {
+        return Err("Unknown server command".into());
+    }
+    let gate = security::Gate::new(app.pool.clone(), false, proxy);
+    let internal = security::Gate::new(app.pool.clone(), true, None);
+    tokio::spawn(security::cleanup(app.pool.clone()));
     let public = Router::new()
-        .route("/health", get(|| async { "ok" }))
+        .route(
+            "/api/v1/refresh",
+            post(security::rotate).layer(DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/api/v1/login",
-            post(|State(app), Json(c)| authenticate(app, c, false)),
+            post(|State(app), Json(c)| authenticate(app, c, false))
+                .layer(DefaultBodyLimit::max(4096)),
         )
         .route("/api/v1/logout", post(logout))
+        .route(
+            "/api/v1/watch",
+            post(tasks::watch).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/api/v1/sync", post(tasks::sync))
         .route("/api/v1/projects", post(tasks::project))
         .route("/api/v1/grants", post(api::grants))
@@ -361,15 +421,25 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             "/api/v1/uploads/{project}",
             post(media::upload).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
+        .layer(axum::middleware::from_fn_with_state(gate, security::guard))
+        .route("/health", get(|| async { "ok" }))
         .with_state(app.clone());
     let panel=Router::new().route("/",get(||async{([("content-security-policy","default-src 'self'; frame-ancestors 'none'; base-uri 'none'; style-src 'unsafe-inline'"),("cache-control","no-store")],Html(include_str!("admin.html")))}))
- .route("/app.js",get(||async{([("content-type","text/javascript")],include_str!("admin.js"))})).route("/login",post(|State(app),Json(c)|authenticate(app,c,true))).route("/manage",post(admin)).layer(DefaultBodyLimit::max(4096)).with_state(app);
+ .route("/app.js",get(||async{([("content-type","text/javascript")],include_str!("admin.js"))})).route("/login",post(|State(app),Json(c)|authenticate(app,c,true))).route("/manage",post(admin)).layer(DefaultBodyLimit::max(4096)).layer(axum::middleware::from_fn_with_state(internal,security::guard)).with_state(app);
     let bind = |key: &str, default: &str| env::var(key).unwrap_or_else(|_| default.into());
     let s = tokio::net::TcpListener::bind(bind("HINA_PUBLIC", "127.0.0.1:17840")).await?;
     let a = tokio::net::TcpListener::bind(bind("HINA_PANEL", "127.0.0.1:17841")).await?;
     tokio::try_join!(
-        axum::serve(s, public).into_future(),
-        axum::serve(a, panel).into_future()
+        axum::serve(
+            s,
+            public.into_make_service_with_connect_info::<std::net::SocketAddr>()
+        )
+        .into_future(),
+        axum::serve(
+            a,
+            panel.into_make_service_with_connect_info::<std::net::SocketAddr>()
+        )
+        .into_future()
     )?;
     Ok(())
 }
