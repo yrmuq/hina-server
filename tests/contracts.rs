@@ -1,0 +1,885 @@
+//! End-to-end contract suite against a disposable PostgreSQL database.
+//! Run with: HINA_DISPOSABLE=yes DATABASE_URL=... cargo test --test contracts -- --ignored --nocapture
+
+use image::ImageFormat;
+use rand::RngCore;
+use serde_json::{Value as V, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    env,
+    io::{BufRead, BufReader, Cursor, Read, Write},
+    net::{TcpListener, TcpStream},
+    process::{Child, Command},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use totp_rs::{Algorithm, Secret, TOTP};
+use uuid::Uuid;
+
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn free_addr() -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().to_string()
+}
+
+fn rand_hex(n: usize) -> String {
+    let mut b = vec![0u8; n];
+    rand::thread_rng().fill_bytes(&mut b);
+    hex::encode(b)
+}
+
+fn seed() -> String {
+    let mut raw = [0u8; 20];
+    rand::thread_rng().fill_bytes(&mut raw);
+    Secret::Raw(raw.to_vec()).to_encoded().to_string()
+}
+
+fn otp(secret: &str, offset_steps: i64) -> String {
+    let raw = Secret::Encoded(secret.into()).to_bytes().unwrap();
+    let totp = TOTP::new(Algorithm::SHA1, 6, 0, 30, raw, None, "Hina".into()).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let t = ((now / 30 + offset_steps) * 30) as u64;
+    totp.generate(t)
+}
+
+fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
+    let mut kb = [0u8; 64];
+    if key.len() > 64 {
+        kb[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        kb[..key.len()].copy_from_slice(key);
+    }
+    let mut o = [0x5cu8; 64];
+    let mut i = [0x36u8; 64];
+    for idx in 0..64 {
+        o[idx] ^= kb[idx];
+        i[idx] ^= kb[idx];
+    }
+    let mut inner = Sha256::new();
+    inner.update(i);
+    inner.update(data);
+    let ih = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(o);
+    outer.update(ih);
+    hex::encode(outer.finalize())
+}
+
+struct Client {
+    public: String,
+    panel: String,
+    agent: ureq::Agent,
+}
+
+impl Client {
+    fn new(public: String, panel: String) -> Self {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(10)))
+            .build()
+            .into();
+        Self {
+            public,
+            panel,
+            agent,
+        }
+    }
+
+    fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&V>,
+        token: &str,
+        expected: u16,
+        admin: bool,
+        idempotency: Option<&str>,
+    ) -> V {
+        let base = if admin { &self.panel } else { &self.public };
+        let url = format!("http://{base}{path}");
+        let mut resp = match method {
+            "GET" => {
+                let mut r = self.agent.get(&url);
+                if !token.is_empty() {
+                    r = r.header("Authorization", format!("Bearer {token}"));
+                }
+                r.call().unwrap()
+            }
+            "DELETE" => {
+                let mut r = self.agent.delete(&url);
+                if !token.is_empty() {
+                    r = r.header("Authorization", format!("Bearer {token}"));
+                }
+                r.call().unwrap()
+            }
+            "PATCH" => {
+                let mut r = self.agent.patch(&url);
+                if !token.is_empty() {
+                    r = r.header("Authorization", format!("Bearer {token}"));
+                }
+                r.send_json(body.unwrap_or(&json!({}))).unwrap()
+            }
+            _ => {
+                let mut r = self.agent.post(&url);
+                if !token.is_empty() {
+                    r = r.header("Authorization", format!("Bearer {token}"));
+                }
+                if let Some(k) = idempotency {
+                    r = r.header("Idempotency-Key", k);
+                }
+                r.send_json(body.unwrap_or(&json!({}))).unwrap()
+            }
+        };
+        let status = resp.status().as_u16();
+        let text = resp.body_mut().read_to_string().unwrap_or_default();
+        assert_eq!(status, expected, "{method} {path} -> {status}: {text}");
+        serde_json::from_str(&text).unwrap_or(V::Null)
+    }
+
+    fn media(&self, method: &str, path: &str, token: &str, body: Option<&[u8]>) -> (u16, Vec<u8>) {
+        let url = format!("http://{}/api/v1/{path}", self.public);
+        let mut resp = if method == "POST" {
+            self.agent
+                .post(&url)
+                .header("Authorization", format!("Bearer {token}"))
+                .send(body.unwrap_or(&[]))
+                .unwrap()
+        } else {
+            self.agent
+                .get(&url)
+                .header("Authorization", format!("Bearer {token}"))
+                .call()
+                .unwrap()
+        };
+        let status = resp.status().as_u16();
+        let bytes = resp.body_mut().read_to_vec().unwrap_or_default();
+        (status, bytes)
+    }
+}
+
+fn spawn_webhook_receiver() -> (u16, Arc<Mutex<Vec<(String, String, Vec<u8>)>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured: Arc<Mutex<Vec<(String, String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let store = captured.clone();
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = handle_webhook_conn(&mut stream, &store);
+        }
+    });
+    (port, captured)
+}
+
+fn handle_webhook_conn(
+    stream: &mut TcpStream,
+    store: &Arc<Mutex<Vec<(String, String, Vec<u8>)>>>,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut first = String::new();
+    reader.read_line(&mut first)?;
+    let mut headers = HashMap::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    let len = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body)?;
+    store.lock().unwrap().push((
+        headers.get("x-hina-event").cloned().unwrap_or_default(),
+        headers
+            .get("x-hina-signature-256")
+            .cloned()
+            .unwrap_or_default(),
+        body,
+    ));
+    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL via HINA_DISPOSABLE=yes and DATABASE_URL"]
+fn full_server_contracts() {
+    assert_eq!(env::var("HINA_DISPOSABLE").as_deref(), Ok("yes"));
+    let db_url = env::var("DATABASE_URL").expect("DATABASE_URL required");
+    let binary = env!("CARGO_BIN_EXE_hina-server");
+    let public = free_addr();
+    let panel = free_addr();
+    let data_dir = env::temp_dir().join(format!("hina-contracts-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let hina_key = rand_hex(32);
+    let admin_login = "root";
+    let admin_pw = rand_hex(18);
+    let admin_secret = seed();
+
+    let status = Command::new(binary)
+        .arg("bootstrap")
+        .env("DATABASE_URL", &db_url)
+        .env("HINA_KEY", &hina_key)
+        .env("HINA_DATA_DIR", &data_dir)
+        .env("HINA_ADMIN", admin_login)
+        .env("HINA_ADMIN_PASSWORD", &admin_pw)
+        .env("HINA_ADMIN_TOTP", &admin_secret)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let _proc = ChildGuard(
+        Command::new(binary)
+            .env("DATABASE_URL", &db_url)
+            .env("HINA_KEY", &hina_key)
+            .env("HINA_DATA_DIR", &data_dir)
+            .env("HINA_PUBLIC", &public)
+            .env("HINA_PANEL", &panel)
+            .env("HINA_ALLOW_LOOPBACK_WEBHOOKS", "yes")
+            .spawn()
+            .unwrap(),
+    );
+
+    let client = Client::new(public.clone(), panel.clone());
+    let mut ready = false;
+    for _ in 0..100 {
+        if client
+            .agent
+            .get(format!("http://{public}/health"))
+            .call()
+            .is_ok_and(|r| r.status().as_u16() == 200)
+        {
+            ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(ready, "server failed to start");
+
+    // Avoid TOTP window rollover mid-test.
+    let rem = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        % 30;
+    if rem > 22 {
+        thread::sleep(Duration::from_secs(31 - rem));
+    }
+
+    let info = client.call("GET", "/api/v1/info", None, "", 200, false, None);
+    let server_id = info["serverId"].as_str().unwrap().to_owned();
+    assert!(Uuid::parse_str(&server_id).is_ok());
+    let openapi = client.call("GET", "/api/v1/openapi.json", None, "", 200, false, None);
+    assert_eq!(openapi["openapi"], "3.1.0");
+
+    // Admin login & TOTP replay protection
+    let prev_login =
+        json!({"login": admin_login, "password": admin_pw, "code": otp(&admin_secret, -1)});
+    let admin_tok = client.call("POST", "/login", Some(&prev_login), "", 200, true, None)["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client.call("POST", "/login", Some(&prev_login), "", 401, true, None);
+
+    let signup = |name: &str| -> (V, String) {
+        let sec = seed();
+        let pw = rand_hex(16);
+        let inv = client.call(
+            "POST",
+            "/manage",
+            Some(&json!({"action": "invite"})),
+            &admin_tok,
+            200,
+            true,
+            None,
+        )["invite"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let req = json!({"login": name, "secret": sec, "password": pw, "code": otp(&sec, 0), "invite": inv});
+        let res = client.call("POST", "/api/v1/login", Some(&req), "", 200, false, None);
+        client.call("POST", "/api/v1/login", Some(&req), "", 401, false, None);
+        (res, pw)
+    };
+
+    let (alice_sess, _alice_pw) = signup("alice");
+    let (bob_sess, bob_pw) = signup("bob");
+    let alice = alice_sess["token"].as_str().unwrap().to_owned();
+    let bob = bob_sess["token"].as_str().unwrap().to_owned();
+    assert_eq!(alice_sess["recoveryCodes"].as_array().unwrap().len(), 8);
+    assert_eq!(alice_sess["serverId"], server_id);
+
+    // Cryptographic server-identity verification before domain change
+    let nonce = rand_hex(16);
+    let fam = alice_sess["family"].as_str().unwrap();
+    let proof_key = alice_sess["serverProofKey"].as_str().unwrap();
+    let proof_resp = client.call(
+        "POST",
+        "/api/v1/identity/verify",
+        Some(&json!({"family": fam, "nonce": nonce})),
+        "",
+        200,
+        false,
+        None,
+    );
+    let expected_proof = hmac_sha256_hex(
+        proof_key.as_bytes(),
+        format!("{server_id}:{fam}:{nonce}").as_bytes(),
+    );
+    assert_eq!(proof_resp["serverId"], server_id);
+    assert_eq!(proof_resp["proof"], expected_proof);
+
+    // Recovery code login (single use) & session management
+    let rc = bob_sess["recoveryCodes"][0].as_str().unwrap();
+    let rc_login = client.call(
+        "POST",
+        "/api/v1/login",
+        Some(&json!({"login": "bob", "password": bob_pw, "recoveryCode": rc, "device": "Phone"})),
+        "",
+        200,
+        false,
+        None,
+    );
+    client.call(
+        "POST",
+        "/api/v1/login",
+        Some(&json!({"login": "bob", "password": bob_pw, "recoveryCode": rc})),
+        "",
+        401,
+        false,
+        None,
+    );
+    let sess_info = client.call(
+        "GET",
+        "/api/v1/sessions",
+        None,
+        rc_login["token"].as_str().unwrap(),
+        200,
+        false,
+        None,
+    );
+    assert_eq!(sess_info["recoveryCodesRemaining"], 7);
+    assert_eq!(sess_info["sessions"].as_array().unwrap().len(), 2);
+    let rc_fam = rc_login["family"].as_str().unwrap();
+    client.call(
+        "DELETE",
+        &format!("/api/v1/sessions/{rc_fam}"),
+        None,
+        &alice,
+        404,
+        false,
+        None,
+    );
+    client.call(
+        "DELETE",
+        &format!("/api/v1/sessions/{rc_fam}"),
+        None,
+        &bob,
+        200,
+        false,
+        None,
+    );
+
+    // Realm separation & refresh reuse detection
+    client.call(
+        "POST",
+        "/manage",
+        Some(&json!({"action": "list"})),
+        &alice,
+        401,
+        true,
+        None,
+    );
+    client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes": []})),
+        &admin_tok,
+        401,
+        false,
+        None,
+    );
+    let (eve_sess, _) = signup("eve");
+    let eve_tok = eve_sess["token"].as_str().unwrap();
+    let eve_ref = eve_sess["refresh"].as_str().unwrap();
+    let fresh = client.call(
+        "POST",
+        "/api/v1/refresh",
+        Some(&json!({"refresh": eve_ref})),
+        "",
+        200,
+        false,
+        None,
+    );
+    client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes": []})),
+        eve_tok,
+        401,
+        false,
+        None,
+    );
+    client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes": []})),
+        fresh["token"].as_str().unwrap(),
+        200,
+        false,
+        None,
+    );
+    client.call(
+        "POST",
+        "/api/v1/refresh",
+        Some(&json!({"refresh": eve_ref})),
+        "",
+        401,
+        false,
+        None,
+    );
+    client.call(
+        "POST",
+        "/api/v1/refresh",
+        Some(&json!({"refresh": fresh["refresh"]})),
+        "",
+        401,
+        false,
+        None,
+    );
+
+    // Projects CRUD, preferences, sync, delta, watch, sharing & member settings
+    let project = Uuid::new_v4().to_string();
+    client.call(
+        "POST",
+        "/api/v1/projects",
+        Some(&json!({"id": project, "name": "Home", "icon": "🏠", "color": "#5947ba"})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    let up_proj = client.call(
+        "PATCH",
+        &format!("/api/v1/projects/{project}"),
+        Some(&json!({"color": "#ff7043", "showCompleted": true})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(up_proj["showCompleted"], true);
+    let prefs = client.call(
+        "PATCH",
+        "/api/v1/preferences",
+        Some(&json!({"defaultReminderTime": "08:30", "sortMode": "priority"})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(prefs["defaultReminderTime"], "08:30");
+
+    let task = json!({"id": Uuid::new_v4(), "title": "Kitchen", "priority": 4, "project": project, "color": "#4caf50", "tags": ["home", "repair"], "sortOrder": "a"});
+    let create = json!({"body": task, "mutation": Uuid::new_v4()});
+    client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes": [create]})),
+        &bob,
+        403,
+        false,
+        None,
+    );
+    let first = client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes": [create]})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    let baseline = first["tasks"][0].clone();
+    assert_eq!(first["preferences"]["defaultReminderTime"], "08:30");
+
+    let delta_empty = client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes": [], "versions": first["versions"]})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(delta_empty["delta"], true);
+    assert!(delta_empty["tasks"].as_array().unwrap().is_empty());
+
+    client.call(
+        "POST",
+        "/api/v1/projects",
+        Some(&json!({"project": project, "share": "bob", "color": "#33766a"})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    client.call(
+        "PATCH",
+        &format!("/api/v1/projects/{project}/member"),
+        Some(&json!({"notifyEdit": false, "color": "#2e7d32"})),
+        &bob,
+        200,
+        false,
+        None,
+    );
+    let shared = client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes": []})),
+        &bob,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(shared["tasks"][0], baseline);
+
+    // Watch long-poll + concurrent field merge + conflict
+    let watch_client = Client::new(public.clone(), panel.clone());
+    let bob_clone = bob.clone();
+    let cursor = shared["cursor"].clone();
+    let watch_handle = thread::spawn(move || {
+        watch_client.call(
+            "POST",
+            "/api/v1/watch",
+            Some(&json!({"cursor": cursor})),
+            &bob_clone,
+            200,
+            false,
+            None,
+        )
+    });
+    thread::sleep(Duration::from_millis(150));
+    let mut edit_title = baseline.clone();
+    edit_title["title"] = json!("Hall");
+    client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes": [{"base": baseline, "body": edit_title, "mutation": Uuid::new_v4()}]})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(watch_handle.join().unwrap()["changed"], true);
+
+    let mut edit_prio = baseline.clone();
+    edit_prio["priority"] = json!(1);
+    let merged = client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes": [{"base": baseline, "body": edit_prio, "mutation": Uuid::new_v4()}]})),
+        &bob,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(merged["tasks"][0]["title"], "Hall");
+    assert_eq!(merged["tasks"][0]["priority"], 1);
+    let mut conflict_edit = baseline.clone();
+    conflict_edit["title"] = json!("Stairs");
+    client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes": [{"base": baseline, "body": conflict_edit, "mutation": Uuid::new_v4()}]})),
+        &bob,
+        409,
+        false,
+        None,
+    );
+
+    // Grants, Webhooks (HMAC-SHA256 verified), REST API, Images + thumbnails, MCP tools
+    let api_tok = client.call(
+        "POST",
+        "/api/v1/grants",
+        Some(&json!({"project": project, "kind": "api", "write": true, "name": "n8n"})),
+        &alice,
+        200,
+        false,
+        None,
+    )["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mcp_ro = client.call(
+        "POST",
+        "/api/v1/grants",
+        Some(&json!({"project": project, "kind": "mcp", "write": false, "name": "ro"})),
+        &alice,
+        200,
+        false,
+        None,
+    )["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mcp_rw = client.call(
+        "POST",
+        "/api/v1/grants",
+        Some(&json!({"project": project, "kind": "mcp", "write": true, "name": "rw"})),
+        &alice,
+        200,
+        false,
+        None,
+    )["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (wh_port, wh_captured) = spawn_webhook_receiver();
+    let wh = client.call(
+        "POST",
+        "/api/v1/webhooks",
+        Some(&json!({"name": "n8n", "url": format!("http://127.0.0.1:{wh_port}/hook"), "projectIds": [project], "events": ["task.created"]})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    let idem = Uuid::new_v4().to_string();
+    for _ in 0..2 {
+        let created = client.call(
+            "POST",
+            "/api/v1/tasks",
+            Some(&json!({"title": "Lamp", "tags": ["lighting"]})),
+            &api_tok,
+            200,
+            false,
+            Some(&idem),
+        );
+        assert_eq!(created["id"], idem);
+    }
+    let q_res = client.call(
+        "GET",
+        "/api/v1/tasks?q=lamp&tag=lighting",
+        None,
+        &api_tok,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(q_res["tasks"].as_array().unwrap().len(), 1);
+    let tags_res = client.call("GET", "/api/v1/tags", None, &api_tok, 200, false, None);
+    assert!(
+        tags_res["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "lighting")
+    );
+
+    for _ in 0..30 {
+        if !wh_captured.lock().unwrap().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let received = wh_captured.lock().unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].0, "task.created");
+    let expected_sig = format!(
+        "sha256={}",
+        hmac_sha256_hex(wh["secret"].as_str().unwrap().as_bytes(), &received[0].2)
+    );
+    assert_eq!(received[0].1, expected_sig);
+    client.call(
+        "DELETE",
+        &format!("/api/v1/webhooks/{}", wh["id"].as_str().unwrap()),
+        None,
+        &alice,
+        200,
+        false,
+        None,
+    );
+
+    // Image upload + thumbnail
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(4, 4)
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    let mut png_bytes = png.into_inner();
+    assert_eq!(
+        client
+            .media(
+                "POST",
+                &format!("uploads/{project}"),
+                &api_tok,
+                Some(&png_bytes[..8])
+            )
+            .0,
+        400
+    );
+    png_bytes.extend_from_slice(b"private-exif");
+    let (up_code, up_body) = client.media(
+        "POST",
+        &format!("uploads/{project}"),
+        &api_tok,
+        Some(&png_bytes),
+    );
+    assert_eq!(up_code, 200);
+    let img_id = serde_json::from_slice::<V>(&up_body).unwrap()["uploadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (dl_code, dl_bytes) = client.media("GET", &format!("images/{img_id}"), &bob, None);
+    assert_eq!(dl_code, 200);
+    assert!(!dl_bytes.windows(12).any(|w| w == b"private-exif"));
+    let (th_code, th_bytes) = client.media("GET", &format!("images/{img_id}?thumb=1"), &bob, None);
+    assert_eq!(th_code, 200);
+    assert!(th_bytes.starts_with(b"\x89PNG"));
+
+    // MCP tools & permissions + recurrence advancement
+    let ro_list = client.call(
+        "POST",
+        "/mcp",
+        Some(&json!({"id": 1, "method": "tools/list"})),
+        &mcp_ro,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(ro_list["result"]["tools"].as_array().unwrap().len(), 5);
+    client.call("POST", "/mcp", Some(&json!({"id": 2, "method": "tools/call", "params": {"name": "create_task", "arguments": {"title": "x"}}})), &mcp_ro, 403, false, None);
+    let rw_list = client.call(
+        "POST",
+        "/mcp",
+        Some(&json!({"id": 1, "method": "tools/list"})),
+        &mcp_rw,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(rw_list["result"]["tools"].as_array().unwrap().len(), 16);
+
+    let issued = client.call(
+        "POST",
+        "/mcp",
+        Some(&json!({
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "create_task",
+                "arguments": {
+                    "title": "Monthly",
+                    "day": "2027-01-31",
+                    "recurrence": {"mode": "scheduled", "freq": "monthly", "interval": 1, "monthlyMode": "last_day"},
+                    "subtasks": [{"id": Uuid::new_v4(), "title": "Review", "done": true}]
+                }
+            }
+        })),
+        &mcp_rw,
+        200,
+        false,
+        None,
+    );
+    let monthly: V =
+        serde_json::from_str(issued["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let closed = client.call(
+        "POST",
+        &format!("/api/v1/tasks/{}/complete", monthly["id"].as_str().unwrap()),
+        Some(&json!({})),
+        &api_tok,
+        200,
+        false,
+        None,
+    );
+    assert!(closed["successor"].is_string());
+
+    // Admin settings, trash purge, revocation, rate limits, reset-admin
+    let report = client.call(
+        "POST",
+        "/manage",
+        Some(&json!({"action": "list"})),
+        &admin_tok,
+        200,
+        true,
+        None,
+    );
+    assert_eq!(report["status"]["serverId"], server_id);
+    assert_eq!(report["settings"]["trashRetentionDays"], 30);
+    let updated = client.call(
+        "POST",
+        "/manage",
+        Some(
+            &json!({"action": "update_settings", "trashRetentionDays": 45, "defaultQuotaMb": 1024}),
+        ),
+        &admin_tok,
+        200,
+        true,
+        None,
+    );
+    assert_eq!(updated["settings"]["trashRetentionDays"], 45);
+    client.call(
+        "POST",
+        "/manage",
+        Some(&json!({"action": "purge_trash"})),
+        &admin_tok,
+        200,
+        true,
+        None,
+    );
+
+    for i in 0..9 {
+        client.call(
+            "POST",
+            "/api/v1/login",
+            Some(&json!({"login": "locked", "password": "invalidpassword", "code": "000000", "invite": "invalid"})),
+            "",
+            if i < 8 { 401 } else { 429 },
+            false,
+            None,
+        );
+    }
+
+    let reset_status = Command::new(binary)
+        .arg("reset-admin")
+        .env("DATABASE_URL", &db_url)
+        .env("HINA_KEY", &hina_key)
+        .env("HINA_DATA_DIR", &data_dir)
+        .env("HINA_ADMIN", admin_login)
+        .env("HINA_ADMIN_PASSWORD", rand_hex(18))
+        .env("HINA_ADMIN_TOTP", seed())
+        .status()
+        .unwrap();
+    assert!(reset_status.success());
+    client.call(
+        "POST",
+        "/manage",
+        Some(&json!({"action": "list"})),
+        &admin_tok,
+        401,
+        true,
+        None,
+    );
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+    println!("OK native Rust server contract suite passed");
+}

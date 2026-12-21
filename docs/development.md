@@ -64,10 +64,10 @@ Use a dedicated mcp token. The local `hina-mcp` binary reads HINA_URL and HINA_M
 
 ## Verification and limitations
 
-Run `cargo test --locked` and `cargo build --locked`. The integration suite `HINA_DISPOSABLE=yes python3 tests/smoke.py` requires DATABASE_URL pointing to an **empty disposable** PostgreSQL database. It creates accounts, issues credentials and writes data. Never run this suite on a real instance.
+Run `cargo test --locked --bins` and `cargo build --locked --bins`. The Rust integration suites `HINA_DISPOSABLE=yes DATABASE_URL=... cargo test --locked --test contracts -- --ignored` and `HINA_DISPOSABLE=yes PGHOST=... cargo test --locked --test proxy -- --ignored` require an **empty disposable** PostgreSQL database. Never run them on a real instance.
 
 Sync currently transfers complete snapshots. A stale edit or forbidden command rejects the entire batch. Local drafts remain on disk. A stale batch needs manual reconciliation. Set repeat to daily, weekly, monthly or yearly and supply day. Native clients also keep the legacy daily flag true for any active series. Date advancement uses UTC server date. Subtasks are an array of up to 100 objects with a UUID id, title and boolean done. An occurrence resets child checkboxes. Uploaded images are decoded under size and concurrency limits, re-encoded as JPEG or PNG and stored in PostgreSQL. Maximum dimensions are 8192 per side and 16 megapixels total. Attachments are restricted to the upload project. Reattach them before changing the project. Abandoned uploads are not removed automatically. No edit history, permanent trash worker, remote push delivery, high availability or load validation is provided yet.
 
 ## Obtaining an integration token
 
-Run `python3 grant.py` in a private Linux terminal. Sign in as a regular project owner with a fresh TOTP code. Choose api for n8n or mcp for an MCP client. Select the root and leave access read-only unless necessary. All its descendants are in scope. The helper stores the token in an exclusive private file under ~/.config/hina and terminates the temporary login session. Use the revoke-all action to invalidate all integration tokens. Removing the local file alone does not revoke a grant.
+Create and revoke scoped API and MCP tokens directly in the Hina Desktop or Hina Mobile Settings screen (or via `POST /api/v1/grants` and `DELETE /api/v1/grants/{id}`). Tokens can be limited by project list, granular permissions, and expiry.

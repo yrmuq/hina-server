@@ -8,4 +8,5 @@
 - `src/webhooks.rs` validates SSRF-safe target URLs and dispatches HMAC-SHA256 signed webhook deliveries. `src/push.rs` dispatches ntfy/FCM wake hints filtered by per-project member preferences.
 - `src/security.rs` enforces proxy/rate/concurrency guards, refresh token rotation, domain-change identity proofs, recovery codes, session management, and session/trash cleanup workers.
 - `src/admin.rs`, `src/admin.html`, and `src/admin.js` implement the isolated localized administration console.
-- `db-init.sh` provisions the non-privileged `hina_app` role; `tests/smoke.py`, `tests/proxy.py`, `tests/ci-check.sh`, and `tests/image-smoke.sh` verify contracts, proxy/nginx TLS, and container isolation.
+- `src/proxy_conf.rs` implements the `hina-server configure-proxy <hostname> [dir]` subcommand for private `.env` and Nginx Proxy Manager snippet generation.
+- `db-init.sh` provisions the non-privileged `hina_app` role; `tests/contracts.rs`, `tests/proxy.rs`, `tests/ci-check.sh`, and `tests/image-smoke.sh` verify contracts, proxy/nginx TLS, and container isolation in native Rust.

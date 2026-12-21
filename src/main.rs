@@ -4,6 +4,7 @@ mod delta;
 mod details;
 mod errors;
 mod media;
+mod proxy_conf;
 mod push;
 mod repeats;
 mod security;
@@ -409,6 +410,17 @@ async fn ensure_server_id(pool: &PgPool) -> std::result::Result<Uuid, Box<dyn st
 
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let command = env::args().nth(1);
+    if command.as_deref() == Some("configure-proxy") {
+        let host = env::args()
+            .nth(2)
+            .ok_or("Usage: hina-server configure-proxy <hostname> [dir]")?;
+        let dir = env::args()
+            .nth(3)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| ".".into()));
+        return proxy_conf::run(&host, &dir);
+    }
     let pool = PgPool::connect(&env::var("DATABASE_URL")?).await?;
     let proxy = security::proxy_config(&pool).await?;
     raw_sql(include_str!("schema.sql")).execute(&pool).await?;
@@ -428,7 +440,6 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         updates: tokio::sync::broadcast::channel(2048).0,
         capacity: Arc::new(Semaphore::new(4)),
     };
-    let command = env::args().nth(1);
     if matches!(command.as_deref(), Some("bootstrap" | "reset-admin")) {
         let login = env::var("HINA_ADMIN")?.to_ascii_lowercase();
         if !(2..=64).contains(&login.len())
