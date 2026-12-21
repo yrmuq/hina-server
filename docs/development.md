@@ -4,6 +4,8 @@ Keep the service on a trusted network during evaluation. This branch is not hard
 
 ## Setup
 
+On a clean Linux host with Docker Compose, OpenSSL and GNU coreutils, run `./setup.sh` from a private terminal for first-time setup. Keep the authenticator enrollment secret private. If setup is interrupted, preserve .env and resume manually. Never generate a replacement key for an existing database.
+
 Build from this checkout. There is no published stable container. Docker Compose needs a persistent encryption key and PostgreSQL password. Generate independent random 32-byte hexadecimal strings locally and store them as HINA_KEY and DB_PASSWORD in a private environment file with permissions 0600. Keep an encrypted backup separate from PostgreSQL. Loss of HINA_KEY prevents decryption of TOTP secrets. Keep APP_TAG set to a local development tag when building from source.
 
 1. Run `docker compose build server` and `docker compose up -d db`.

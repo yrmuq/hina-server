@@ -1,6 +1,6 @@
 services:
   db:
-    image: postgres:17.5@sha256:aadf2c0696f5ef357aa7a68da995137f0cf17bad0bf6e1f17de06ae5c769b302
+    image: postgres:17.12@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a
     restart: unless-stopped
     environment:
       POSTGRES_DB: hina

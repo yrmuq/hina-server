@@ -32,3 +32,17 @@ jobs:
           HINA_DISPOSABLE=yes DATABASE_URL="postgresql://$USER@localhost/postgres?host=$dir" python3 tests/smoke.py
       - name: Check container build
         run: docker build -t hina-check .
+      - name: Verify the two-container deployment
+        run: |
+          set -eu
+          export APP_TAG=ci-local DB_PASSWORD="$(openssl rand -hex 32)" HINA_KEY="$(openssl rand -hex 32)"
+          docker tag hina-check ghcr.io/yrmuq/hina-server:ci-local
+          trap 'docker compose down -v' EXIT
+          docker compose up -d --wait db
+          export HINA_ADMIN=operator HINA_ADMIN_PASSWORD="$(openssl rand -hex 24)" HINA_ADMIN_TOTP="$(openssl rand 20 | base32)"
+          docker compose run --rm --no-deps -e HINA_ADMIN -e HINA_ADMIN_PASSWORD -e HINA_ADMIN_TOTP server bootstrap
+          unset HINA_ADMIN HINA_ADMIN_PASSWORD HINA_ADMIN_TOTP
+          docker compose up -d --no-build --pull never
+          curl --retry 8 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:17840/health | grep -q ok
+          curl -fsS http://127.0.0.1:17841/ | grep -q Administration
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:17840/manage)" = 404
