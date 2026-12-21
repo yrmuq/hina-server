@@ -46,6 +46,4 @@ jobs:
           docker compose run --rm --no-deps -e HINA_ADMIN -e HINA_ADMIN_PASSWORD -e HINA_ADMIN_TOTP server bootstrap
           unset HINA_ADMIN HINA_ADMIN_PASSWORD HINA_ADMIN_TOTP
           docker compose up -d --no-build --pull never
-          curl --retry 8 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:17840/health | grep -q ok
-          curl -fsS http://127.0.0.1:17841/ | grep -q Administration
-          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:17840/manage)" = 404
+          bash tests/compose.sh
