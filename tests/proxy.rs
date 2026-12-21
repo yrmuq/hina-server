@@ -197,13 +197,18 @@ fn proxy_and_nginx_contracts() {
         ("X-Real-IP", "invalid"),
         ("Origin", "https://other.test"),
     ] {
-        let mut req = agent
-            .post(format!("http://{public}/api/v1/sync"))
-            .header("Host", host)
-            .header("X-Real-IP", "127.0.0.1")
-            .header("X-Forwarded-Proto", "https")
-            .header("X-Hina-Proxy", &proxy_key);
-        req = req.header(bad_k, bad_v);
+        let mut req = agent.post(format!("http://{public}/api/v1/sync"));
+        for (k, default_v) in [
+            ("Host", host),
+            ("X-Real-IP", "127.0.0.1"),
+            ("X-Forwarded-Proto", "https"),
+            ("X-Hina-Proxy", proxy_key.as_str()),
+        ] {
+            req = req.header(k, if k == bad_k { bad_v } else { default_v });
+        }
+        if bad_k == "Origin" {
+            req = req.header(bad_k, bad_v);
+        }
         assert_eq!(
             req.send_json(json!({"changes": []}))
                 .unwrap()
