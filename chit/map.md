@@ -2,3 +2,4 @@
 - src/tasks.rs checks project access and applies sync commands. src/api.rs uses the same path for automation and MCP.
 - src/media.rs stores images under project access control. src/bin/hina-mcp.rs provides stdio transport for the remote endpoint.
 - src/admin.html and src/admin.js implement invitation issuance and user session controls.
+- grant.py uses the public HTTPS API to issue scoped integration tokens and close the temporary session.

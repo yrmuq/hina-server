@@ -248,6 +248,19 @@ async fn auth(app: &App, h: &HeaderMap, realm: &str) -> Result<Auth> {
         write: r.get("writable"),
     })
 }
+async fn logout(State(app): State<App>, h: HeaderMap) -> Reply {
+    auth(&app, &h, "native").await?;
+    let token = h["authorization"]
+        .to_str()
+        .map_err(|_| unauthorized())?
+        .strip_prefix("Bearer ")
+        .ok_or_else(unauthorized)?;
+    sqlx::query("DELETE FROM sessions WHERE digest=$1")
+        .bind(digest(token))
+        .execute(&app.pool)
+        .await?;
+    Ok(Json(json!({"ok":true})))
+}
 async fn admin(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> Reply {
     auth(&app, &h, "admin").await?;
     match v["action"].as_str() {
@@ -335,6 +348,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             "/api/v1/login",
             post(|State(app), Json(c)| authenticate(app, c, false)),
         )
+        .route("/api/v1/logout", post(logout))
         .route("/api/v1/sync", post(tasks::sync))
         .route("/api/v1/projects", post(tasks::project))
         .route("/api/v1/grants", post(api::grants))

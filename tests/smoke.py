@@ -98,6 +98,8 @@ def check():
     call("/api/v1/images/"+image,None,bob,403)
     call("/api/v1/grants",dict(revoke=True),alice)
     call("/api/v1/tasks",None,api,401)
+    call("/api/v1/logout",{},alice)
+    sync(alice,status=401)
     print("OK bootstrap, TOTP, invitations, isolation, sharing, retries, merge, conflict, n8n, MCP, revocation")
 
 if __name__=="__main__":

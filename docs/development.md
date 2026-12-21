@@ -64,3 +64,7 @@ Use a dedicated mcp token. The local `hina-mcp` binary reads HINA_URL and HINA_M
 Run `cargo test --locked` and `cargo build --locked`. The integration suite `HINA_DISPOSABLE=yes python3 tests/smoke.py` requires DATABASE_URL pointing to an **empty disposable** PostgreSQL database. It creates accounts, issues credentials and writes data. Never run this suite on a real instance.
 
 Sync currently transfers complete snapshots. A stale edit or forbidden command rejects the entire batch. Local drafts remain on disk. A stale batch needs manual reconciliation. Daily recurrence uses UTC server date for the next occurrence. The prototype stores images in PostgreSQL, checks signatures only and does not remove abandoned uploads automatically. No edit history, permanent trash worker, remote push delivery, high availability or load validation is provided yet.
+
+## Obtaining an integration token
+
+Run `python3 grant.py` in a private Linux terminal. Sign in as a regular project owner with a fresh TOTP code. Choose api for n8n or mcp for an MCP client. Select the root and leave access read-only unless necessary. All its descendants are in scope. The helper stores the token in an exclusive private file under ~/.config/hina and terminates the temporary login session. Use the revoke-all action to invalidate all integration tokens. Removing the local file alone does not revoke a grant.
