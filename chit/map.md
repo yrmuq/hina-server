@@ -1,0 +1,4 @@
+- src/main.rs mounts public and administrative Axum listeners and handles authentication through SQLx and PostgreSQL. src/schema.sql initializes storage.
+- src/tasks.rs checks project access and applies sync commands. src/api.rs uses the same path for automation and MCP.
+- src/media.rs stores images under project access control. src/bin/hina-mcp.rs provides stdio transport for the remote endpoint.
+- src/admin.html and src/admin.js implement invitation issuance and user session controls.

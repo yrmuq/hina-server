@@ -7,13 +7,13 @@
 ---
 
 > [!NOTE]
-> Hina is in design. This repository has no installable build yet.
+> Development build. Use a disposable database on a trusted network. Public deployment has not been validated.
 
 ---
 
-Hina Server is the planned Rust and Axum backend for a personal and shared offline task planner. It will synchronize devices and host a separate administration interface.
+Hina Server is a Rust and Axum backend for a personal and shared offline task planner. It synchronizes devices and hosts a separate administration interface.
 
-[Architecture and acceptance criteria](docs/architecture.md)
+[Development setup and implemented API](docs/development.md) · [Architecture and acceptance criteria](docs/architecture.md)
 
 ---
 

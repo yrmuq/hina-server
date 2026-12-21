@@ -1,0 +1,35 @@
+services:
+  db:
+    image: postgres:17.5@sha256:aadf2c0696f5ef357aa7a68da995137f0cf17bad0bf6e1f17de06ae5c769b302
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: hina
+      POSTGRES_USER: hina
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set a random hexadecimal DB_PASSWORD}
+    volumes:
+      - pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "hina"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  server:
+    image: ghcr.io/yrmuq/hina-server:${APP_TAG:-latest}
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "${PUBLIC_BIND:-127.0.0.1}:${PUBLIC_PORT:-17840}:17840"
+      - "${ADMIN_BIND:-127.0.0.1}:${ADMIN_PORT:-17841}:17841"
+    environment:
+      HINA_KEY: ${HINA_KEY:?set a persistent 32 byte hex key}
+      DATABASE_URL: postgresql://hina:${DB_PASSWORD}@db/hina
+      HINA_PUBLIC: 0.0.0.0:17840
+      HINA_PANEL: 0.0.0.0:17841
+volumes:
+  pg:
