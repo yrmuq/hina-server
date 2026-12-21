@@ -233,8 +233,7 @@ pub async fn generate_recovery_codes(tx: &mut Tx<'_>, uid: Uuid) -> Result<Vec<S
     let mut plain = Vec::with_capacity(8);
     let alphabet = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     for _ in 0..8 {
-        let mut raw = [0u8; 8];
-        rand::thread_rng().fill_bytes(&mut raw);
+        let raw: [u8; 8] = rand::random();
         let s: String = raw
             .iter()
             .map(|b| alphabet[(*b as usize) % alphabet.len()] as char)

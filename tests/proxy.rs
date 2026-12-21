@@ -2,7 +2,6 @@
 //! and optional live Nginx HTTPS integration test.
 //! Run with: HINA_DISPOSABLE=yes PGHOST=... cargo test --test proxy -- --ignored --nocapture
 
-use rand::RngCore;
 use serde_json::{Value as V, json};
 use std::{
     env,
@@ -14,7 +13,7 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use totp_rs::{Algorithm, Secret, TOTP};
+use totp_rs::{Algorithm, Builder as TotpBuilder, Secret};
 use uuid::Uuid;
 
 struct ChildGuard(Child);
@@ -31,25 +30,31 @@ fn free_addr() -> String {
 }
 
 fn rand_hex(n: usize) -> String {
-    let mut b = vec![0u8; n];
-    rand::thread_rng().fill_bytes(&mut b);
+    let b: Vec<u8> = (0..n).map(|_| rand::random::<u8>()).collect();
     hex::encode(b)
 }
 
 fn seed() -> String {
-    let mut raw = [0u8; 20];
-    rand::thread_rng().fill_bytes(&mut raw);
-    Secret::Raw(raw.to_vec()).to_encoded().to_string()
+    let raw: [u8; 20] = rand::random();
+    Secret::new_stack(raw).to_base32()
 }
 
 fn otp(secret: &str) -> String {
-    let raw = Secret::Encoded(secret.into()).to_bytes().unwrap();
-    let totp = TOTP::new(Algorithm::SHA1, 6, 0, 30, raw, None, "Hina".into()).unwrap();
+    let secret = Secret::try_from_base32(secret).unwrap();
+    let totp = TotpBuilder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(6)
+        .with_skew(0)
+        .with_step_duration(30)
+        .with_secret(secret)
+        .with_account_name("Hina")
+        .build()
+        .unwrap();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    totp.generate(now)
+    totp.generate(now).to_string()
 }
 
 #[test]

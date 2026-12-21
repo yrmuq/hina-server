@@ -34,7 +34,7 @@ pub fn extract_tags(body: &V) -> Vec<String> {
 }
 
 pub async fn fetch_projects(tx: &mut security::Tx<'_>, a: &Auth) -> Result<Vec<V>> {
-    let rows: Vec<V> = query_scalar(&format!(
+    let rows: Vec<V> = query_scalar(sqlx_core::sql_str::AssertSqlSafe(format!(
         "SELECT jsonb_build_object( \
            'id',p.id,'name',p.name,'icon',p.icon,'color',p.color,'description',p.description, \
            'parent',p.parent,'root',p.root,'owner',p.owner_id,'sortOrder',p.sort_order, \
@@ -46,7 +46,7 @@ pub async fn fetch_projects(tx: &mut security::Tx<'_>, a: &Auth) -> Result<Vec<V
              'notifyComplete',m2.notify_complete,'notifyComment',m2.notify_comment,'notifyInvite',m2.notify_invite \
            ) ORDER BY acc.login) FROM members m2 JOIN accounts acc ON acc.id=m2.actor WHERE m2.project=p.root),'[]'::jsonb) \
          ) FROM projects p WHERE p.id IN ({ACCESS}) ORDER BY p.sort_order, p.name, p.id"
-    ))
+    )))
     .bind(a.uid)
     .fetch_all(&mut **tx)
     .await?;
@@ -1217,9 +1217,9 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
 pub async fn watch(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> Reply {
     let a = auth(&app, &h, "native").await?;
     let mut rx = app.updates.subscribe();
-    let roots: Vec<Uuid> = query_scalar(&format!(
+    let roots: Vec<Uuid> = query_scalar(sqlx_core::sql_str::AssertSqlSafe(format!(
         "SELECT DISTINCT root FROM projects WHERE id IN ({ACCESS})"
-    ))
+    )))
     .bind(a.uid)
     .fetch_all(&app.pool)
     .await?;

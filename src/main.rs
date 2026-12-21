@@ -12,7 +12,7 @@ mod tasks;
 mod webhooks;
 
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce, aead::Aead};
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
@@ -21,7 +21,6 @@ use axum::{
     routing::{delete, get, patch, post},
 };
 use errors::*;
-use rand::RngCore;
 use serde::Deserialize;
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
@@ -29,7 +28,7 @@ use sqlx_core::{query::query, query_scalar::query_scalar, raw_sql::raw_sql, row:
 use sqlx_postgres::PgPool;
 use std::{collections::HashMap, env, sync::Arc, time::Instant};
 use tokio::sync::{Mutex, Semaphore};
-use totp_rs::{Algorithm, Secret, TOTP};
+use totp_rs::{Algorithm, Builder as TotpBuilder, Secret};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -83,12 +82,11 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 }
 
 pub fn seal(app: &App, x: &str) -> Result<Vec<u8>> {
-    let mut n = [0; 12];
-    rand::thread_rng().fill_bytes(&mut n);
+    let n: [u8; 12] = rand::random();
     let mut out = n.to_vec();
     out.extend(
         app.key
-            .encrypt(Nonce::from_slice(&n), x.as_bytes())
+            .encrypt(&Nonce::from(n), x.as_bytes())
             .map_err(|_| invalid())?,
     );
     Ok(out)
@@ -98,23 +96,31 @@ pub fn unseal(app: &App, blob: &[u8]) -> Result<String> {
     if blob.len() < 28 {
         return Err(unauthorized());
     }
+    let n: [u8; 12] = blob[..12].try_into().map_err(|_| unauthorized())?;
     let bytes = app
         .key
-        .decrypt(Nonce::from_slice(&blob[..12]), &blob[12..])
+        .decrypt(&Nonce::from(n), &blob[12..])
         .map_err(|_| unauthorized())?;
     String::from_utf8(bytes).map_err(|_| invalid())
 }
 
 pub fn verify(seed: String, code: &str) -> Result<i64> {
-    let raw = Secret::Encoded(seed).to_bytes().map_err(|_| invalid())?;
-    let otp =
-        TOTP::new(Algorithm::SHA1, 6, 0, 30, raw, None, "Hina".into()).map_err(|_| invalid())?;
+    let secret = Secret::try_from_base32(&seed).map_err(|_| invalid())?;
+    let otp = TotpBuilder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(6)
+        .with_skew(0)
+        .with_step_duration(30)
+        .with_secret(secret)
+        .with_account_name("Hina")
+        .build()
+        .map_err(|_| invalid())?;
     let step = chrono::Utc::now().timestamp() / 30;
     // A code entered just before rollover can arrive after password verification.
     // Persist the matched counter so the grace period cannot enable replay.
     [step, step - 1]
         .into_iter()
-        .find(|counter| otp.check(code, (counter * 30) as u64))
+        .find(|counter| otp.check(code, (counter * 30) as u64).is_some())
         .ok_or_else(unauthorized)
 }
 
@@ -124,10 +130,7 @@ async fn hash(password: String) -> Result<String> {
     }
     tokio::task::spawn_blocking(move || {
         Argon2::default()
-            .hash_password(
-                password.as_bytes(),
-                &SaltString::generate(&mut rand::rngs::OsRng),
-            )
+            .hash_password(password.as_bytes())
             .map(|x| x.to_string())
             .map_err(|_| invalid())
     })
@@ -453,9 +456,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         if secret.len() != 32 {
             return Err("Expected a 20-byte Base32 secret".into());
         }
-        Secret::Encoded(secret.clone())
-            .to_bytes()
-            .map_err(|_| "invalid seed")?;
+        Secret::try_from_base32(&secret).map_err(|_| "invalid seed")?;
         let pw = hash(env::var("HINA_ADMIN_PASSWORD")?)
             .await
             .map_err(|_| "Password length 12..256 bytes")?;

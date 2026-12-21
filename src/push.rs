@@ -154,7 +154,7 @@ pub async fn enqueue(
          WHERE p.id=ANY($1) AND d.family IS DISTINCT FROM $2 \
          ORDER BY d.family,p.id ON CONFLICT(family,root) DO UPDATE SET ticket=excluded.ticket,due=least(push_wakes.due,now()+interval '3 seconds'),attempts=0"
     );
-    query(&sql)
+    query(sqlx_core::sql_str::AssertSqlSafe(sql))
         .bind(roots)
         .bind(sender)
         .execute(&mut **tx)
