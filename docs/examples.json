@@ -1,0 +1,33 @@
+{
+  "contract": 1,
+  "today": "2026-12-21",
+  "zone": "Europe/Berlin",
+  "bindings": {"inbox": "a", "date": "b"},
+  "routing": [
+    {"id":"capture", "day":null, "expect":"a"},
+    {"id":"today", "day":"2026-12-21", "expect":"b"},
+    {"id":"inbox-schedule", "from":"a", "day":"2026-12-22", "expect":"b"},
+    {"id":"inbox-override", "from":"a", "day":"2026-12-22", "chosen":"home", "expect":"home"},
+    {"id":"remove-day", "from":"b", "day":null, "expect":"a"},
+    {"id":"ordinary-clear", "from":"home", "day":null, "expect":"home"},
+    {"id":"ordinary-date", "from":"home", "day":"2026-12-21", "expect":"home"}
+  ],
+  "dateLists": [
+    {"id":"late", "day":"2026-12-20", "expect":["today.overdue"]},
+    {"id":"now", "day":"2026-12-21", "expect":["today.current"]},
+    {"id":"overlap", "day":"2026-12-22", "expect":["tomorrow","next"]},
+    {"id":"later", "day":"2026-12-23", "expect":["next"]},
+    {"id":"unscheduled", "day":null, "expect":[]},
+    {"id":"closed", "day":"2026-12-20", "completed":true, "expect":["completed"]},
+    {"id":"deleted", "day":"2026-12-22", "trashed":true, "expect":[]}
+  ],
+  "dailyCompletion": [
+    {"firstDue":"2026-12-14", "completedOn":"2026-12-21", "overdueCount":7, "next":"2026-12-22"},
+    {"firstDue":"2026-12-20", "completedOn":"2026-12-21", "overdueCount":1, "next":"2026-12-22"}
+  ],
+  "replication": [
+    {"id":"independent", "base":{"priority":4,"title":"Bread"}, "first":{"priority":1}, "second":{"title":"Rye bread"}, "expect":{"priority":1,"title":"Rye bread"}},
+    {"id":"overlap", "base":{"priority":4}, "first":{"priority":1}, "second":{"priority":2}, "expectConflict":["priority"]},
+    {"id":"double-complete", "occurrence":"s1/g1/2026-12-14", "actors":["alice","bob"], "expect":{"credited":"alice","successors":1,"completionEvents":1}}
+  ]
+}
