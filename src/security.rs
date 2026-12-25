@@ -555,6 +555,16 @@ pub async fn purge_expired_trash(app: &App) -> Result<u64> {
 
 pub async fn cleanup(app: App) {
     loop {
+        let log_days: i32 = query_scalar(
+            "SELECT value FROM server_settings WHERE key='security_log_retention_days'",
+        )
+        .fetch_optional(&app.pool)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v: V| v.as_i64())
+        .filter(|&d| (1..=3650).contains(&d))
+        .unwrap_or(90) as i32;
         if raw_sql(
             "DELETE FROM sessions WHERE expires IS NOT NULL AND expires<=now(); \
              DELETE FROM refresh_tokens WHERE expires<=now(); \
@@ -562,7 +572,6 @@ pub async fn cleanup(app: App) {
              DELETE FROM push_devices d WHERE NOT EXISTS(SELECT 1 FROM refresh_tokens r WHERE r.family=d.family AND NOT r.used AND r.expires>now()); \
              DELETE FROM invitations WHERE expires<=now(); \
              DELETE FROM login_limits WHERE started<now()-interval '5 minutes'; \
-             DELETE FROM security_events WHERE created<now()-interval '90 days'; \
              DELETE FROM events WHERE created<now()-interval '90 days';",
         )
         .execute(&app.pool)
@@ -570,6 +579,14 @@ pub async fn cleanup(app: App) {
         .is_err()
         {
             eprintln!("HINA-DB01 session cleanup failed");
+        }
+        if query("DELETE FROM security_events WHERE created < now() - make_interval(days => $1)")
+            .bind(log_days)
+            .execute(&app.pool)
+            .await
+            .is_err()
+        {
+            eprintln!("HINA-DB01 audit cleanup failed");
         }
         let _ = purge_expired_trash(&app).await;
         tokio::time::sleep(std::time::Duration::from_secs(300)).await;

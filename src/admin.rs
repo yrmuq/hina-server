@@ -2,15 +2,15 @@ use super::*;
 
 pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> Reply {
     let operator = auth(&app, &h, "admin").await?.uid;
+    let current_bearer = h["authorization"]
+        .to_str()
+        .unwrap_or("")
+        .trim_start_matches("Bearer ")
+        .to_owned();
     match v["action"].as_str() {
         Some("logout") => {
             query("DELETE FROM sessions WHERE digest=$1")
-                .bind(digest(
-                    h["authorization"]
-                        .to_str()
-                        .unwrap()
-                        .trim_start_matches("Bearer "),
-                ))
+                .bind(digest(&current_bearer))
                 .execute(&app.pool)
                 .await?;
             return Ok(Json(json!({"ok": true})));
@@ -27,6 +27,23 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
             security::audit(&mut tx, operator, "invite", None).await?;
             tx.commit().await?;
             return Ok(Json(json!({"invite": t, "expiresHours": hours})));
+        }
+        Some("revoke_invite") => {
+            let dig = v["digest"].as_str().ok_or_else(invalid)?;
+            if dig.len() != 64 || !dig.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid());
+            }
+            let mut tx = app.pool.begin().await?;
+            let removed = query("DELETE FROM invitations WHERE digest=$1")
+                .bind(dig)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            if removed == 0 {
+                return Err(not_found());
+            }
+            security::audit(&mut tx, operator, "revoke_invite", None).await?;
+            tx.commit().await?;
         }
         Some("disable" | "enable" | "revoke") => {
             let id = api::id(&v["id"])?;
@@ -57,6 +74,119 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
+        }
+        Some("delete_user") => {
+            let id = api::id(&v["id"])?;
+            let mut tx = app.pool.begin().await?;
+            query("SELECT id FROM accounts WHERE id=$1 AND NOT admin FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(denied)?;
+            let owned_projects: Vec<Uuid> =
+                query_scalar("SELECT id FROM projects WHERE owner_id=$1")
+                    .bind(id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+            let blobs = if owned_projects.is_empty() {
+                query("DELETE FROM images WHERE actor=$1 RETURNING storage_key, thumb_key")
+                    .bind(id)
+                    .fetch_all(&mut *tx)
+                    .await?
+            } else {
+                query("DELETE FROM images WHERE actor=$1 OR project=ANY($2) RETURNING storage_key, thumb_key")
+                    .bind(id)
+                    .bind(&owned_projects)
+                    .fetch_all(&mut *tx)
+                    .await?
+            };
+            query("DELETE FROM events WHERE actor=$1 OR project=ANY($2)")
+                .bind(id)
+                .bind(&owned_projects)
+                .execute(&mut *tx)
+                .await?;
+            query("DELETE FROM members WHERE actor=$1 OR project=ANY($2)")
+                .bind(id)
+                .bind(&owned_projects)
+                .execute(&mut *tx)
+                .await?;
+            if !owned_projects.is_empty() {
+                query("DELETE FROM tasks WHERE project=ANY($1)")
+                    .bind(&owned_projects)
+                    .execute(&mut *tx)
+                    .await?;
+                query("DELETE FROM task_changes WHERE project=ANY($1)")
+                    .bind(&owned_projects)
+                    .execute(&mut *tx)
+                    .await?;
+                query("DELETE FROM project_clocks WHERE project=ANY($1)")
+                    .bind(&owned_projects)
+                    .execute(&mut *tx)
+                    .await?;
+                query("DELETE FROM push_wakes WHERE root=ANY($1)")
+                    .bind(&owned_projects)
+                    .execute(&mut *tx)
+                    .await?;
+                query("DELETE FROM projects WHERE owner_id=$1 AND parent IS NOT NULL")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                // Detach any remaining foreign subprojects before deleting owned roots.
+                query("UPDATE projects SET parent=NULL WHERE parent=ANY($1)")
+                    .bind(&owned_projects)
+                    .execute(&mut *tx)
+                    .await?;
+                query("DELETE FROM projects WHERE owner_id=$1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            query("DELETE FROM receipts WHERE actor=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            query("DELETE FROM push_devices WHERE actor=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            query("DELETE FROM refresh_tokens WHERE actor=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            query("DELETE FROM device_proofs WHERE actor=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            query("DELETE FROM sessions WHERE actor=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            query("DELETE FROM webhooks WHERE actor=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            query("DELETE FROM recovery_codes WHERE actor=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            query("DELETE FROM user_preferences WHERE actor=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            query("DELETE FROM accounts WHERE id=$1 AND NOT admin")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            security::audit(&mut tx, operator, "delete_user", Some(id)).await?;
+            tx.commit().await?;
+            for row in blobs {
+                if let Some(sk) = row.get::<Option<String>, _>("storage_key") {
+                    let _ = app.blobs.delete(&sk).await;
+                }
+                if let Some(tk) = row.get::<Option<String>, _>("thumb_key") {
+                    let _ = app.blobs.delete(&tk).await;
+                }
+            }
         }
         Some("set_quota") => {
             let id = api::id(&v["id"])?;
@@ -120,6 +250,150 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
             tx.commit().await?;
             return Ok(Json(json!({"recoveryCode": code})));
         }
+        Some("change_admin_password") => {
+            let cur_pw = v["currentPassword"]
+                .as_str()
+                .ok_or_else(invalid)?
+                .to_owned();
+            let cur_code = v["currentCode"].as_str().ok_or_else(invalid)?;
+            let new_pw = v["newPassword"].as_str().unwrap_or("").to_owned();
+            let new_secret = v["newSecret"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let new_code = v["newCode"].as_str().map(str::trim).unwrap_or("");
+            if cur_code.len() != 6 || !cur_code.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            if new_pw.is_empty() && new_secret.is_none() {
+                return Err(invalid());
+            }
+            let mut tx = app.pool.begin().await?;
+            let row =
+                query("SELECT password, secret FROM accounts WHERE id=$1 AND admin FOR UPDATE")
+                    .bind(operator)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(unauthorized)?;
+            let stored_pw: String = row.get("password");
+            let pw_ok = tokio::task::spawn_blocking(move || {
+                PasswordHash::new(&stored_pw).is_ok_and(|ph| {
+                    Argon2::default()
+                        .verify_password(cur_pw.as_bytes(), &ph)
+                        .is_ok()
+                })
+            })
+            .await
+            .map_err(|_| invalid())?;
+            if !pw_ok {
+                return Err(unauthorized());
+            }
+            let cur_secret = unseal(&app, &row.get::<Vec<u8>, _>("secret"))?;
+            let step = verify(cur_secret, cur_code)?;
+            let updated_step =
+                query("UPDATE accounts SET last_step=$2 WHERE id=$1 AND last_step<$2 AND admin")
+                    .bind(operator)
+                    .bind(step)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            if updated_step != 1 {
+                return Err(unauthorized());
+            }
+            if !new_pw.is_empty() {
+                let hashed = hash(new_pw).await?;
+                query("UPDATE accounts SET password=$2 WHERE id=$1 AND admin")
+                    .bind(operator)
+                    .bind(hashed)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if let Some(sec) = new_secret {
+                if sec.len() != 32
+                    || new_code.len() != 6
+                    || !new_code.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(invalid());
+                }
+                let nstep = verify(sec.clone(), new_code)?;
+                query("UPDATE accounts SET secret=$2, last_step=$3 WHERE id=$1 AND admin")
+                    .bind(operator)
+                    .bind(seal(&app, &sec)?)
+                    .bind(nstep)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            // Invalidate all other admin sessions while keeping the current session alive.
+            query("DELETE FROM sessions WHERE actor=$1 AND digest!=$2")
+                .bind(operator)
+                .bind(digest(&current_bearer))
+                .execute(&mut *tx)
+                .await?;
+            security::audit(
+                &mut tx,
+                operator,
+                "admin_credentials_changed",
+                Some(operator),
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(Json(json!({"credentialsUpdated": true})));
+        }
+        Some("clear_webhook_queue") => {
+            let mut tx = app.pool.begin().await?;
+            let cleared = query("DELETE FROM webhook_deliveries")
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            security::audit(&mut tx, operator, "clear_webhook_queue", None).await?;
+            tx.commit().await?;
+            return Ok(Json(json!({"cleared": cleared, "queue": "webhooks"})));
+        }
+        Some("clear_push_queue") => {
+            let mut tx = app.pool.begin().await?;
+            let cleared = query("DELETE FROM push_wakes")
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            security::audit(&mut tx, operator, "clear_push_queue", None).await?;
+            tx.commit().await?;
+            return Ok(Json(json!({"cleared": cleared, "queue": "push"})));
+        }
+        Some("test_push") => {
+            let ntfy_origin = app.push.origin.clone();
+            let fcm_ready = app.push.fcm.is_some();
+            let ntfy_status = if let Some(origin) = ntfy_origin {
+                let probe = tokio::task::spawn_blocking(move || {
+                    let agent: ureq::Agent = ureq::Agent::config_builder()
+                        .max_redirects(0)
+                        .timeout_global(Some(std::time::Duration::from_secs(5)))
+                        .build()
+                        .into();
+                    match agent.get(&origin).call() {
+                        Ok(resp) => format!("HTTP {}", resp.status().as_u16()),
+                        Err(ureq::Error::StatusCode(c)) => format!("HTTP {c}"),
+                        Err(_) => "unreachable".to_owned(),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| "error".into());
+                probe
+            } else {
+                "not_configured".to_owned()
+            };
+            let fcm_status = if fcm_ready {
+                "configured_requires_device_token"
+            } else {
+                "not_configured"
+            };
+            return Ok(Json(json!({
+                "pushTest": {
+                    "ntfy": ntfy_status,
+                    "firebase": fcm_status
+                }
+            })));
+        }
         Some("update_settings") => {
             let mut tx = app.pool.begin().await?;
             if let Some(days) = v["trashRetentionDays"].as_i64() {
@@ -127,6 +401,15 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
                     return Err(invalid());
                 }
                 query("INSERT INTO server_settings(key,value,updated_at) VALUES('trash_retention_days',$1,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()")
+                    .bind(json!(days))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if let Some(days) = v["securityLogRetentionDays"].as_i64() {
+                if !(1..=3650).contains(&days) {
+                    return Err(invalid());
+                }
+                query("INSERT INTO server_settings(key,value,updated_at) VALUES('security_log_retention_days',$1,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()")
                     .bind(json!(days))
                     .execute(&mut *tx)
                     .await?;
@@ -156,15 +439,28 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
                     if s.is_empty() {
                         continue;
                     }
-                    let u = url::Url::parse(s).map_err(|_| invalid())?;
+                    let u = url::Url::parse(s).map_err(|_| {
+                        Error::new(
+                            StatusCode::BAD_REQUEST,
+                            "HINA-VAL01",
+                            "invalid_webhook_origin",
+                        )
+                    })?;
                     if !matches!(u.scheme(), "http" | "https")
                         || u.host_str().is_none()
                         || !u.username().is_empty()
                         || u.password().is_some()
                     {
-                        return Err(invalid());
+                        return Err(Error::new(
+                            StatusCode::BAD_REQUEST,
+                            "HINA-VAL01",
+                            "invalid_webhook_origin",
+                        ));
                     }
-                    clean.push(u.origin().ascii_serialization());
+                    let orig = u.origin().ascii_serialization();
+                    if !clean.contains(&orig) {
+                        clean.push(orig);
+                    }
                 }
                 query("INSERT INTO server_settings(key,value,updated_at) VALUES('webhook_allowed_origins',$1,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()")
                     .bind(json!(clean))
@@ -187,15 +483,51 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
 
     let users_offset = v["usersOffset"].as_i64().unwrap_or(0).max(0);
     let users_limit = v["usersLimit"].as_i64().unwrap_or(50).clamp(1, 200);
+    let users_q = v["usersQuery"].as_str().unwrap_or("").trim().to_owned();
+    let users_like = format!("%{users_q}%");
+
+    let devices_offset = v["devicesOffset"].as_i64().unwrap_or(0).max(0);
+    let devices_limit = v["devicesLimit"].as_i64().unwrap_or(50).clamp(1, 200);
+    let devices_kind = v["devicesKind"].as_str().unwrap_or("").trim().to_owned();
+    let devices_q = v["devicesQuery"].as_str().unwrap_or("").trim().to_owned();
+    let devices_like = format!("%{devices_q}%");
+
     let log_offset = v["logOffset"].as_i64().unwrap_or(0).max(0);
     let log_limit = v["logLimit"].as_i64().unwrap_or(50).clamp(1, 200);
+    let log_q = v["logQuery"].as_str().unwrap_or("").trim().to_owned();
+    let log_like = format!("%{log_q}%");
 
-    let total_users: i64 = query_scalar("SELECT count(*) FROM accounts WHERE NOT admin")
-        .fetch_one(&app.pool)
-        .await?;
-    let total_log: i64 = query_scalar("SELECT count(*) FROM security_events")
-        .fetch_one(&app.pool)
-        .await?;
+    let total_users: i64 =
+        query_scalar("SELECT count(*) FROM accounts WHERE NOT admin AND ($1='' OR login ILIKE $2)")
+            .bind(&users_q)
+            .bind(&users_like)
+            .fetch_one(&app.pool)
+            .await?;
+
+    let total_devices: i64 = query_scalar(
+        "SELECT count(*) FROM ( \
+           SELECT actor,label,'native' AS kind,expires FROM refresh_tokens WHERE NOT used \
+           UNION ALL \
+           SELECT actor,label,kind,expires FROM sessions WHERE kind IN ('api','mcp') \
+         ) d JOIN accounts a ON d.actor=a.id \
+         WHERE (d.expires>now() OR (d.expires IS NULL AND d.kind IN ('api','mcp'))) \
+           AND ($1='' OR d.kind=$1) \
+           AND ($2='' OR a.login ILIKE $3 OR d.label ILIKE $3)",
+    )
+    .bind(&devices_kind)
+    .bind(&devices_q)
+    .bind(&devices_like)
+    .fetch_one(&app.pool)
+    .await?;
+
+    let total_log: i64 = query_scalar(
+        "SELECT count(*) FROM security_events se LEFT JOIN accounts a ON se.actor=a.id \
+         WHERE ($1='' OR se.action ILIKE $2 OR COALESCE(a.login,'system') ILIKE $2)",
+    )
+    .bind(&log_q)
+    .bind(&log_like)
+    .fetch_one(&app.pool)
+    .await?;
 
     let users: Vec<V> = query_scalar(
         "SELECT jsonb_build_object( \
@@ -204,30 +536,74 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
            'projects',COALESCE((SELECT count(*) FROM projects WHERE owner_id=a.id AND deleted_at IS NULL),0), \
            'tasks',COALESCE((SELECT count(*) FROM tasks t JOIN projects p ON p.id=t.project WHERE p.owner_id=a.id AND t.deleted_at IS NULL),0), \
            'sessions',(SELECT count(*) FROM sessions WHERE actor=a.id AND (expires>now() OR (expires IS NULL AND kind IN ('api','mcp')))) \
-         ) FROM accounts a WHERE NOT a.admin ORDER BY a.login LIMIT $1 OFFSET $2",
+         ) FROM accounts a WHERE NOT a.admin AND ($3='' OR a.login ILIKE $4) \
+         ORDER BY a.login LIMIT $1 OFFSET $2",
     )
     .bind(users_limit)
     .bind(users_offset)
+    .bind(&users_q)
+    .bind(&users_like)
     .fetch_all(&app.pool)
     .await?;
 
     let devices: Vec<V> = query_scalar(
-        "SELECT jsonb_build_object('id',family,'login',login,'label',label,'kind',kind,'expires',expires,'scope',scope,'permissions',permissions,'write',writable,'lastUsedAt',last_used_at) \
-         FROM ( \
-           SELECT family,actor,label,'native' AS kind,expires,NULL AS scope,NULL::text[] AS permissions,true AS writable,NULL::timestamptz AS last_used_at FROM refresh_tokens WHERE NOT used \
+        "SELECT jsonb_build_object( \
+           'id',d.family,'login',a.login,'label',d.label,'kind',d.kind,'expires',d.expires, \
+           'scope',d.scope,'allProjects',d.all_projects,'permissions',d.permissions,'write',d.writable,'lastUsedAt',d.last_used_at, \
+           'projectNames',COALESCE((SELECT jsonb_agg(p.name ORDER BY p.name) FROM projects p WHERE p.id=ANY(d.scopes)),'[]'::jsonb) \
+         ) FROM ( \
+           SELECT family,actor,label,'native' AS kind,expires,NULL AS scope,NULL::uuid[] AS scopes,true AS all_projects,NULL::text[] AS permissions,true AS writable,NULL::timestamptz AS last_used_at FROM refresh_tokens WHERE NOT used \
            UNION ALL \
-           SELECT family,actor,label,kind,expires,scope,permissions,writable,last_used_at FROM sessions WHERE kind IN ('api','mcp') \
-         ) d JOIN accounts ON actor=id WHERE (expires>now() OR (expires IS NULL AND kind IN ('api','mcp'))) ORDER BY login,expires ASC NULLS LAST",
+           SELECT family,actor,label,kind,expires,scope,scopes,all_projects,permissions,writable,last_used_at FROM sessions WHERE kind IN ('api','mcp') \
+         ) d JOIN accounts a ON d.actor=a.id \
+         WHERE (d.expires>now() OR (d.expires IS NULL AND d.kind IN ('api','mcp'))) \
+           AND ($3='' OR d.kind=$3) \
+           AND ($4='' OR a.login ILIKE $5 OR d.label ILIKE $5) \
+         ORDER BY a.login,d.expires ASC NULLS LAST LIMIT $1 OFFSET $2",
     )
+    .bind(devices_limit)
+    .bind(devices_offset)
+    .bind(&devices_kind)
+    .bind(&devices_q)
+    .bind(&devices_like)
     .fetch_all(&app.pool)
     .await?;
 
     let log: Vec<V> = query_scalar(
-        "SELECT jsonb_build_object('date',created,'actor',login,'action',action,'subject',subject) \
-         FROM security_events LEFT JOIN accounts ON actor=id ORDER BY seq DESC LIMIT $1 OFFSET $2",
+        "SELECT jsonb_build_object('date',se.created,'actor',a.login,'action',se.action,'subject',se.subject) \
+         FROM security_events se LEFT JOIN accounts a ON se.actor=a.id \
+         WHERE ($3='' OR se.action ILIKE $4 OR COALESCE(a.login,'system') ILIKE $4) \
+         ORDER BY se.seq DESC LIMIT $1 OFFSET $2",
     )
     .bind(log_limit)
     .bind(log_offset)
+    .bind(&log_q)
+    .bind(&log_like)
+    .fetch_all(&app.pool)
+    .await?;
+
+    let invitations: Vec<V> = query_scalar(
+        "SELECT jsonb_build_object('digest',digest,'expires',expires) \
+         FROM invitations WHERE expires>now() ORDER BY expires ASC LIMIT 100",
+    )
+    .fetch_all(&app.pool)
+    .await?;
+
+    let webhook_queue_items: Vec<V> = query_scalar(
+        "SELECT jsonb_build_object( \
+           'id',wd.id,'webhookName',w.name,'eventName',wd.event_name, \
+           'attempts',wd.attempts,'nextDue',wd.next_due,'lastError',w.last_error \
+         ) FROM webhook_deliveries wd JOIN webhooks w ON wd.webhook_id=w.id \
+         ORDER BY wd.next_due ASC LIMIT 50",
+    )
+    .fetch_all(&app.pool)
+    .await?;
+
+    let push_queue_items: Vec<V> = query_scalar(
+        "SELECT jsonb_build_object('root',pw.root,'provider',pd.provider,'attempts',pw.attempts,'due',pw.due) \
+         FROM push_wakes pw JOIN push_devices pd ON pw.family=pd.family \
+         ORDER BY pw.due ASC LIMIT 50",
+    )
     .fetch_all(&app.pool)
     .await?;
 
@@ -262,6 +638,12 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
             .await?
             .and_then(|v: V| v.as_i64())
             .unwrap_or(30);
+    let security_log_days: i64 =
+        query_scalar("SELECT value FROM server_settings WHERE key='security_log_retention_days'")
+            .fetch_optional(&app.pool)
+            .await?
+            .and_then(|v: V| v.as_i64())
+            .unwrap_or(90);
     let default_quota_bytes: i64 =
         query_scalar("SELECT value FROM server_settings WHERE key='default_quota_bytes'")
             .fetch_optional(&app.pool)
@@ -288,6 +670,7 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
             "uptimeSeconds": app.started_at.elapsed().as_secs(),
             "storageBackend": app.blobs.backend_name(),
             "totalUsers": total_users,
+            "totalDevices": total_devices,
             "totalLog": total_log,
             "totalProjects": total_projects,
             "totalTasks": total_tasks,
@@ -304,6 +687,7 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
         },
         "settings": {
             "trashRetentionDays": trash_days,
+            "securityLogRetentionDays": security_log_days,
             "defaultQuotaMb": default_quota_bytes / (1024 * 1024),
             "maxProjectsPerUser": max_projects_per_user,
             "webhookAllowedOrigins": webhook_allowed_origins
@@ -312,12 +696,18 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
             "usersOffset": users_offset,
             "usersLimit": users_limit,
             "totalUsers": total_users,
+            "devicesOffset": devices_offset,
+            "devicesLimit": devices_limit,
+            "totalDevices": total_devices,
             "logOffset": log_offset,
             "logLimit": log_limit,
             "totalLog": total_log
         },
         "users": users,
         "devices": devices,
+        "invitations": invitations,
+        "webhookQueueItems": webhook_queue_items,
+        "pushQueueItems": push_queue_items,
         "log": log
     })))
 }

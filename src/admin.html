@@ -66,10 +66,12 @@ button:disabled{opacity:.6;cursor:default}
   <section id="panel" hidden>
     <div class="tabs" id="tabs"></div>
     <div class="controls" style="margin-bottom:12px">
-      <button id="invite" data-i18n="new_invite">New invitation (24 h)</button>
+      <input id="inviteHours" type="number" min="1" max="168" value="24" style="width:92px" aria-label="Invite hours">
+      <button id="invite" data-i18n="new_invite">New invitation</button>
       <button id="refresh" class="secondary" data-i18n="refresh">Refresh</button>
       <button id="purge" class="secondary" data-i18n="purge_trash">Purge expired trash</button>
     </div>
+    <p id="sessionWarn" class="alert" hidden></p>
     <div id="inviteOut" class="invite-box" hidden></div>
     <div id="view"></div>
   </section>

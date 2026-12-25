@@ -1523,6 +1523,127 @@ fn full_server_contracts() {
         None,
     );
 
+    // Custom invite TTL, list unused invitations, revoke invite
+    let inv48 = client.call(
+        "POST",
+        "/manage",
+        Some(&json!({"action": "invite", "expiresHours": 48})),
+        &admin_tok,
+        200,
+        true,
+        None,
+    );
+    assert_eq!(inv48["expiresHours"], 48);
+    let list_with_inv = client.call(
+        "POST",
+        "/manage",
+        Some(&json!({
+            "action": "list",
+            "usersQuery": "eve",
+            "devicesKind": "api",
+            "devicesLimit": 1,
+            "logQuery": "invite"
+        })),
+        &admin_tok,
+        200,
+        true,
+        None,
+    );
+    assert_eq!(list_with_inv["users"].as_array().unwrap().len(), 1);
+    assert_eq!(list_with_inv["users"][0]["login"], "eve");
+    assert!(
+        list_with_inv["pagination"]["totalDevices"]
+            .as_i64()
+            .unwrap()
+            >= 1
+    );
+    assert!(list_with_inv["devices"].as_array().unwrap().len() <= 1);
+    assert!(
+        list_with_inv["log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["action"].as_str().unwrap_or("").contains("invite"))
+    );
+    let inv_dig = list_with_inv["invitations"][0]["digest"].as_str().unwrap();
+    client.call(
+        "POST",
+        "/manage",
+        Some(&json!({"action": "revoke_invite", "digest": inv_dig})),
+        &admin_tok,
+        200,
+        true,
+        None,
+    );
+
+    // Security log retention, push probe, queue clearing, user deletion, admin creds rotation
+    let log_ret = client.call(
+        "POST",
+        "/manage",
+        Some(&json!({"action": "update_settings", "securityLogRetentionDays": 30})),
+        &admin_tok,
+        200,
+        true,
+        None,
+    );
+    assert_eq!(log_ret["settings"]["securityLogRetentionDays"], 30);
+    let push_test = client.call(
+        "POST",
+        "/manage",
+        Some(&json!({"action": "test_push"})),
+        &admin_tok,
+        200,
+        true,
+        None,
+    );
+    assert!(push_test["pushTest"]["ntfy"].is_string());
+    let clr_wh = client.call(
+        "POST",
+        "/manage",
+        Some(&json!({"action": "clear_webhook_queue"})),
+        &admin_tok,
+        200,
+        true,
+        None,
+    );
+    assert!(clr_wh["cleared"].is_u64());
+    let clr_push = client.call(
+        "POST",
+        "/manage",
+        Some(&json!({"action": "clear_push_queue"})),
+        &admin_tok,
+        200,
+        true,
+        None,
+    );
+    assert!(clr_push["cleared"].is_u64());
+    let eve_id = eve_sess["id"].as_str().unwrap();
+    let after_del_eve = client.call(
+        "POST",
+        "/manage",
+        Some(&json!({"action": "delete_user", "id": eve_id, "usersQuery": "eve"})),
+        &admin_tok,
+        200,
+        true,
+        None,
+    );
+    assert_eq!(after_del_eve["users"].as_array().unwrap().len(), 0);
+    let rotated = client.call(
+        "POST",
+        "/manage",
+        Some(&json!({
+            "action": "change_admin_password",
+            "currentPassword": admin_pw,
+            "currentCode": otp(&admin_secret, 0),
+            "newPassword": rand_hex(18)
+        })),
+        &admin_tok,
+        200,
+        true,
+        None,
+    );
+    assert_eq!(rotated["credentialsUpdated"], true);
+
     for i in 0..9 {
         client.call(
             "POST",
