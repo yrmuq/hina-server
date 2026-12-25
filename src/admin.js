@@ -66,6 +66,15 @@ const I18N = {
     webhook_queue_title: "Pending webhook deliveries",
     push_queue_title: "Pending push wakes",
     clear_queue: "Clear queue",
+    retry: "Retry",
+    remove: "Remove",
+    all_actions: "All actions",
+    errors_only: "Alerts & errors only",
+    generate_2fa: "Generate 2FA key",
+    extend_session: "Extend session",
+    session_extended: "Session extended by 15 min",
+    invalid_origin_hint: "Enter http(s)://host[:port] without path or credentials",
+    push_device_target: "Test device (optional)",
     admin_creds_title: "Admin password & 2FA",
     current_pw: "Current password",
     current_totp: "Current TOTP (6 digits)",
@@ -143,6 +152,15 @@ const I18N = {
     webhook_queue_title: "Очередь вебхуков",
     push_queue_title: "Очередь push-уведомлений",
     clear_queue: "Очистить очередь",
+    retry: "Повторить",
+    remove: "Убрать",
+    all_actions: "Все действия",
+    errors_only: "Только ошибки и тревоги",
+    generate_2fa: "Сгенерировать 2FA-ключ",
+    extend_session: "Продлить сессию",
+    session_extended: "Сессия продлена на 15 мин",
+    invalid_origin_hint: "Укажи http(s)://хост[:порт] без пути и пароля",
+    push_device_target: "Устройство для проверки (опционально)",
     admin_creds_title: "Пароль и 2FA администратора",
     current_pw: "Текущий пароль",
     current_totp: "Текущий TOTP (6 цифр)",
@@ -166,6 +184,11 @@ let devicesKind = "";
 let devicesQuery = "";
 let logOffset = 0;
 let logQuery = "";
+let logAction = "";
+let logErrorsOnly = false;
+let invitesOffset = 0;
+let warnTimer = null;
+let expireTimer = null;
 
 function listParams(extra = {}) {
   return {
@@ -176,8 +199,69 @@ function listParams(extra = {}) {
     devicesQuery,
     logOffset,
     logQuery,
+    logAction,
+    logErrorsOnly,
+    invitesOffset,
     ...extra
   };
+}
+
+function scheduleSessionTimers() {
+  clearTimeout(warnTimer);
+  clearTimeout(expireTimer);
+  const w = el("#sessionWarn");
+  if (w) { w.hidden = true; w.replaceChildren(); }
+  warnTimer = setTimeout(() => {
+    const box = el("#sessionWarn");
+    if (!box) return;
+    box.hidden = false;
+    box.replaceChildren();
+    const sp = document.createElement("span");
+    sp.textContent = t("session_warn") + " ";
+    const ext = document.createElement("button");
+    ext.type = "button";
+    ext.className = "secondary";
+    ext.textContent = t("extend_session");
+    ext.onclick = async () => {
+      const r = await request("/manage", { action: "renew_session" });
+      token = r.token;
+      scheduleSessionTimers();
+      el("#alert").textContent = t("session_extended");
+    };
+    box.append(sp, ext);
+  }, 780000);
+  expireTimer = setTimeout(() => location.reload(), 900000);
+}
+
+function renderQrSvg(qr) {
+  if (!qr || !qr.rows || !qr.size) return null;
+  const ns = "http://www.w3.org/2000/svg";
+  const quiet = 2;
+  const dim = qr.size + quiet * 2;
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${dim} ${dim}`);
+  svg.setAttribute("width", "180");
+  svg.setAttribute("height", "180");
+  const bg = document.createElementNS(ns, "rect");
+  bg.setAttribute("width", String(dim));
+  bg.setAttribute("height", String(dim));
+  bg.setAttribute("fill", "#ffffff");
+  svg.append(bg);
+  for (let r = 0; r < qr.size; r++) {
+    const row = qr.rows[r];
+    for (let c = 0; c < row.length; c++) {
+      if (row[c] === "1") {
+        const px = document.createElementNS(ns, "rect");
+        px.setAttribute("x", String(c + quiet));
+        px.setAttribute("y", String(r + quiet));
+        px.setAttribute("width", "1");
+        px.setAttribute("height", "1");
+        px.setAttribute("fill", "#000000");
+        svg.append(px);
+      }
+    }
+  }
+  return svg;
 }
 
 function resolveLang() {
@@ -293,6 +377,9 @@ async function manage(payload) {
     el("#alert").textContent = `ntfy: ${res.pushTest.ntfy} · Firebase: ${res.pushTest.firebase}`;
     return;
   }
+  if (res.secret && res.otpauth) {
+    return res;
+  }
   lastData = res;
   renderPanel();
 }
@@ -391,10 +478,22 @@ function renderPanel() {
       r.className = "card-row";
       const left = document.createElement("div");
       left.textContent = `${q.webhookName} · ${q.eventName} · #${q.attempts}`;
-      const right = document.createElement("span");
-      right.className = "meta";
-      right.textContent = [q.lastError || "", new Date(q.nextDue).toLocaleString()].filter(Boolean).join(" · ");
-      r.append(left, right);
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      meta.textContent = [q.lastError || "", new Date(q.nextDue).toLocaleString()].filter(Boolean).join(" · ");
+      left.append(meta);
+      const acts = document.createElement("div");
+      acts.className = "controls";
+      const rb = document.createElement("button");
+      rb.className = "secondary";
+      rb.textContent = t("retry");
+      rb.onclick = () => manage({ action: "retry_webhook_item", id: q.id });
+      const db = document.createElement("button");
+      db.className = "danger";
+      db.textContent = "×";
+      db.onclick = () => manage({ action: "delete_webhook_item", id: q.id });
+      acts.append(rb, db);
+      r.append(left, acts);
       view.append(r);
     }
 
@@ -414,11 +513,23 @@ function renderPanel() {
       const r = document.createElement("div");
       r.className = "card-row";
       const left = document.createElement("div");
-      left.textContent = `${q.provider} · #${q.attempts}`;
-      const right = document.createElement("span");
-      right.className = "meta";
-      right.textContent = new Date(q.due).toLocaleString();
-      r.append(left, right);
+      left.textContent = [q.login || "", q.projectName || "", q.provider, `#${q.attempts}`].filter(Boolean).join(" · ");
+      const meta = document.createElement("div");
+      meta.className = "meta";
+      meta.textContent = [q.lastError || "", new Date(q.due).toLocaleString()].filter(Boolean).join(" · ");
+      left.append(meta);
+      const acts = document.createElement("div");
+      acts.className = "controls";
+      const rb = document.createElement("button");
+      rb.className = "secondary";
+      rb.textContent = t("retry");
+      rb.onclick = () => manage({ action: "retry_push_item", root: q.root, family: q.family });
+      const db = document.createElement("button");
+      db.className = "danger";
+      db.textContent = "×";
+      db.onclick = () => manage({ action: "delete_push_item", root: q.root, family: q.family });
+      acts.append(rb, db);
+      r.append(left, acts);
       view.append(r);
     }
   } else if (currentTab === "users") {
@@ -497,9 +608,10 @@ function renderPanel() {
     if (uPager) view.append(uPager);
 
     const invs = lastData.invitations || [];
-    if (invs.length) {
+    const totalInvs = pg.totalInvites != null ? pg.totalInvites : invs.length;
+    if (totalInvs > 0) {
       const invH = document.createElement("h2");
-      invH.textContent = `${t("pending_invites")} (${invs.length})`;
+      invH.textContent = `${t("pending_invites")} (${totalInvs})`;
       view.append(invH);
       for (const inv of invs) {
         const r = document.createElement("div");
@@ -516,6 +628,11 @@ function renderPanel() {
         r.append(meta, rb);
         view.append(r);
       }
+      const invPager = mkPager(pg.invitesOffset || 0, pg.invitesLimit || 25, totalInvs, (nextOff) => {
+        invitesOffset = nextOff;
+        manage({ action: "list" });
+      });
+      if (invPager) view.append(invPager);
     }
   } else if (currentTab === "devices") {
     const filterBar = document.createElement("div");
@@ -633,12 +750,33 @@ function renderPanel() {
     const origInp = document.createElement("input");
     origInp.type = "text";
     origInp.placeholder = "http://192.168.1.50:5678";
+    const origHint = document.createElement("div");
+    origHint.className = "alert";
+    const validateOriginLocal = (raw) => {
+      if (!raw) return true;
+      try {
+        const u = new URL(raw);
+        return (u.protocol === "http:" || u.protocol === "https:") &&
+          !u.username && !u.password &&
+          (u.pathname === "/" || u.pathname === "") && !u.search && !u.hash;
+      } catch {
+        return false;
+      }
+    };
+    origInp.oninput = () => {
+      const v = origInp.value.trim();
+      origHint.textContent = validateOriginLocal(v) ? "" : t("invalid_origin_hint");
+    };
     const addBtn = document.createElement("button");
     addBtn.className = "secondary";
     addBtn.textContent = t("add_origin");
     addBtn.onclick = async () => {
       const v = origInp.value.trim();
       if (!v) return;
+      if (!validateOriginLocal(v)) {
+        origHint.textContent = t("invalid_origin_hint");
+        return;
+      }
       await manage({
         action: "update_settings",
         webhookAllowedOrigins: [...curOrigins, v]
@@ -646,7 +784,7 @@ function renderPanel() {
       el("#alert").textContent = t("saved_msg");
     };
     addRow.append(origInp, addBtn);
-    whBox.append(addRow);
+    whBox.append(addRow, origHint);
 
     const notifTitle = document.createElement("h2");
     notifTitle.textContent = t("notifications_title");
@@ -665,10 +803,24 @@ function renderPanel() {
       r.append(s1, s2);
       notifList.append(r);
     }
+    const pushTestRow = document.createElement("div");
+    pushTestRow.className = "controls";
+    const pushSel = document.createElement("select");
+    const optAny = document.createElement("option");
+    optAny.value = "";
+    optAny.textContent = t("push_device_target");
+    pushSel.append(optAny);
+    for (const pd of (lastData.pushDevices || [])) {
+      const o = document.createElement("option");
+      o.value = pd.family;
+      o.textContent = `${pd.login} · ${pd.provider}`;
+      pushSel.append(o);
+    }
     const testPushBtn = document.createElement("button");
     testPushBtn.className = "secondary";
     testPushBtn.textContent = t("test_push");
-    testPushBtn.onclick = () => manage({ action: "test_push" });
+    testPushBtn.onclick = () => manage({ action: "test_push", family: pushSel.value || undefined });
+    pushTestRow.append(pushSel, testPushBtn);
 
     // Admin password / 2FA rotation form
     const credTitle = document.createElement("h2");
@@ -683,11 +835,35 @@ function renderPanel() {
       inp.required = req;
       return inp;
     };
+    const newSecInp = mkText(t("new_secret"), "newSecret", "text", false);
+    const qrPreview = document.createElement("div");
+    const genBtn = document.createElement("button");
+    genBtn.type = "button";
+    genBtn.className = "secondary";
+    genBtn.textContent = t("generate_2fa");
+    genBtn.onclick = async () => {
+      const res = await manage({ action: "generate_2fa" });
+      if (!res || !res.secret) return;
+      newSecInp.value = res.secret;
+      qrPreview.replaceChildren();
+      qrPreview.className = "invite-box";
+      const keyLine = document.createElement("div");
+      keyLine.append(document.createTextNode(res.secret + " "), mkCopyBtn(res.secret));
+      const uriLine = document.createElement("div");
+      uriLine.className = "meta";
+      uriLine.style.margin = "6px 0";
+      uriLine.append(document.createTextNode(res.otpauth + " "), mkCopyBtn(res.otpauth));
+      qrPreview.append(keyLine, uriLine);
+      const svg = renderQrSvg(res.qr);
+      if (svg) qrPreview.append(svg);
+    };
     credForm.append(
       mkText(t("current_pw"), "currentPassword", "password", true),
       mkText(t("current_totp"), "currentCode", "text", true),
       mkText(t("new_pw"), "newPassword", "password", false),
-      mkText(t("new_secret"), "newSecret", "text", false),
+      genBtn,
+      newSecInp,
+      qrPreview,
       mkText(t("new_totp"), "newCode", "text", false)
     );
     const credBtn = document.createElement("button");
@@ -707,12 +883,34 @@ function renderPanel() {
         newCode: String(fd.get("newCode") || "")
       });
       credForm.reset();
+      qrPreview.replaceChildren();
+      qrPreview.className = "";
     };
 
-    view.append(form, whTitle, whBox, notifTitle, notifList, testPushBtn, credTitle, credForm);
+    view.append(form, whTitle, whBox, notifTitle, notifList, pushTestRow, credTitle, credForm);
   } else if (currentTab === "log") {
     const filterBar = document.createElement("div");
     filterBar.className = "controls";
+    const actSel = document.createElement("select");
+    const optAll = document.createElement("option");
+    optAll.value = "";
+    optAll.textContent = t("all_actions");
+    actSel.append(optAll);
+    for (const aName of (lastData.logActions || [])) {
+      const o = document.createElement("option");
+      o.value = aName;
+      o.textContent = aName;
+      actSel.append(o);
+    }
+    actSel.value = logAction;
+    actSel.onchange = () => { logAction = actSel.value; logOffset = 0; manage({ action: "list" }); };
+    const errLbl = document.createElement("label");
+    errLbl.className = "controls";
+    const errChk = document.createElement("input");
+    errChk.type = "checkbox";
+    errChk.checked = logErrorsOnly;
+    errChk.onchange = () => { logErrorsOnly = errChk.checked; logOffset = 0; manage({ action: "list" }); };
+    errLbl.append(errChk, document.createTextNode(t("errors_only")));
     const searchInp = document.createElement("input");
     searchInp.type = "search";
     searchInp.placeholder = t("search");
@@ -721,7 +919,7 @@ function renderPanel() {
     goBtn.className = "secondary";
     goBtn.textContent = t("refresh");
     goBtn.onclick = () => { logQuery = searchInp.value.trim(); logOffset = 0; manage({ action: "list" }); };
-    filterBar.append(searchInp, goBtn);
+    filterBar.append(actSel, errLbl, searchInp, goBtn);
     view.append(filterBar);
 
     for (const ev of lastData.log) {
@@ -754,11 +952,7 @@ el("#loginForm").onsubmit = async (ev) => {
   ev.preventDefault();
   const data = Object.fromEntries(new FormData(el("#loginForm")));
   token = (await request("/login", data)).token;
-  setTimeout(() => {
-    const w = el("#sessionWarn");
-    if (w) { w.hidden = false; w.textContent = t("session_warn"); }
-  }, 780000);
-  setTimeout(() => location.reload(), 900000);
+  scheduleSessionTimers();
   el("#loginForm").reset();
   el("#loginForm").hidden = true;
   el("#panel").hidden = false;

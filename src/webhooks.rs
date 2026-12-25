@@ -400,15 +400,22 @@ async fn dispatch_once(app: &App) -> Result<usize> {
                     .await?;
             }
             Ok(status) => {
+                let err_msg = format!("HTTP {status}");
                 query("UPDATE webhooks SET last_status=$2,last_error=$3,last_triggered_at=now() WHERE id=$1")
                     .bind(webhook_id)
                     .bind(status as i32)
-                    .bind(format!("HTTP {status}"))
+                    .bind(&err_msg)
                     .execute(&app.pool)
                     .await?;
                 if attempts >= 5 {
                     query("DELETE FROM webhook_deliveries WHERE id=$1")
                         .bind(delivery_id)
+                        .execute(&app.pool)
+                        .await?;
+                } else {
+                    query("UPDATE webhook_deliveries SET last_error=$2 WHERE id=$1")
+                        .bind(delivery_id)
+                        .bind(&err_msg)
                         .execute(&app.pool)
                         .await?;
                 }
@@ -422,6 +429,12 @@ async fn dispatch_once(app: &App) -> Result<usize> {
                 if attempts >= 5 || err == "blocked_url" || err == "ssrf_blocked" {
                     query("DELETE FROM webhook_deliveries WHERE id=$1")
                         .bind(delivery_id)
+                        .execute(&app.pool)
+                        .await?;
+                } else {
+                    query("UPDATE webhook_deliveries SET last_error=$2 WHERE id=$1")
+                        .bind(delivery_id)
+                        .bind(&err)
                         .execute(&app.pool)
                         .await?;
                 }

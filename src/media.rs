@@ -376,6 +376,23 @@ async fn allowed(app: &App, a: &Auth, project: Uuid) -> Result<()> {
     }
 }
 
+async fn allowed_write(app: &App, a: &Auth, project: Uuid) -> Result<()> {
+    let root: Option<Uuid> = query_scalar(
+        "SELECT p.root FROM projects p WHERE p.id=$1 AND p.deleted_at IS NULL \
+         AND (p.owner_id=$2 OR EXISTS(SELECT 1 FROM members WHERE actor=$2 AND project=p.root AND role<>'viewer'))",
+    )
+    .bind(project)
+    .bind(a.uid)
+    .fetch_optional(&app.pool)
+    .await?;
+    let root = root.ok_or_else(denied)?;
+    if a.allows_root(root) {
+        Ok(())
+    } else {
+        Err(denied())
+    }
+}
+
 pub async fn upload(
     State(app): State<App>,
     Path(project): Path<Uuid>,
@@ -386,7 +403,7 @@ pub async fn upload(
     if !a.can("attachments:write") {
         return Err(denied());
     }
-    allowed(&app, &a, project).await?;
+    allowed_write(&app, &a, project).await?;
     let slot = app
         .decoders
         .clone()

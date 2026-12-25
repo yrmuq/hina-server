@@ -340,6 +340,79 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
             tx.commit().await?;
             return Ok(Json(json!({"credentialsUpdated": true})));
         }
+        Some("renew_session") => {
+            let fresh = token();
+            let mut tx = app.pool.begin().await?;
+            let updated = query(
+                "UPDATE sessions SET digest=$1, expires=now() + interval '15 minutes' \
+                 WHERE digest=$2 AND actor=$3 AND kind='admin'",
+            )
+            .bind(digest(&fresh))
+            .bind(digest(&current_bearer))
+            .bind(operator)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if updated != 1 {
+                return Err(unauthorized());
+            }
+            tx.commit().await?;
+            return Ok(Json(json!({"token": fresh, "expiresIn": 900})));
+        }
+        Some("generate_2fa") => {
+            let secret = Secret::generate().to_base32();
+            let otpauth = format!("otpauth://totp/Hina:admin?secret={secret}&issuer=Hina");
+            let qr = qr::encode_json(&otpauth);
+            return Ok(Json(json!({
+                "secret": secret,
+                "otpauth": otpauth,
+                "qr": qr
+            })));
+        }
+        Some("retry_webhook_item") => {
+            let id = api::id(&v["id"])?;
+            let mut tx = app.pool.begin().await?;
+            query("UPDATE webhook_deliveries SET next_due=now() WHERE id=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            security::audit(&mut tx, operator, "retry_webhook_item", Some(id)).await?;
+            tx.commit().await?;
+        }
+        Some("delete_webhook_item") => {
+            let id = api::id(&v["id"])?;
+            let mut tx = app.pool.begin().await?;
+            query("DELETE FROM webhook_deliveries WHERE id=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            security::audit(&mut tx, operator, "delete_webhook_item", Some(id)).await?;
+            tx.commit().await?;
+        }
+        Some("retry_push_item") => {
+            let root = api::id(&v["root"])?;
+            let family = api::id(&v["family"])?;
+            let mut tx = app.pool.begin().await?;
+            query("UPDATE push_wakes SET due=now() WHERE root=$1 AND family=$2")
+                .bind(root)
+                .bind(family)
+                .execute(&mut *tx)
+                .await?;
+            security::audit(&mut tx, operator, "retry_push_item", Some(family)).await?;
+            tx.commit().await?;
+        }
+        Some("delete_push_item") => {
+            let root = api::id(&v["root"])?;
+            let family = api::id(&v["family"])?;
+            let mut tx = app.pool.begin().await?;
+            query("DELETE FROM push_wakes WHERE root=$1 AND family=$2")
+                .bind(root)
+                .bind(family)
+                .execute(&mut *tx)
+                .await?;
+            security::audit(&mut tx, operator, "delete_push_item", Some(family)).await?;
+            tx.commit().await?;
+        }
         Some("clear_webhook_queue") => {
             let mut tx = app.pool.begin().await?;
             let cleared = query("DELETE FROM webhook_deliveries")
@@ -363,34 +436,91 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
         Some("test_push") => {
             let ntfy_origin = app.push.origin.clone();
             let fcm_ready = app.push.fcm.is_some();
-            let ntfy_status = if let Some(origin) = ntfy_origin {
-                let probe = tokio::task::spawn_blocking(move || {
-                    let agent: ureq::Agent = ureq::Agent::config_builder()
-                        .max_redirects(0)
-                        .timeout_global(Some(std::time::Duration::from_secs(5)))
-                        .build()
-                        .into();
-                    match agent.get(&origin).call() {
-                        Ok(resp) => format!("HTTP {}", resp.status().as_u16()),
-                        Err(ureq::Error::StatusCode(c)) => format!("HTTP {c}"),
-                        Err(_) => "unreachable".to_owned(),
-                    }
-                })
-                .await
-                .unwrap_or_else(|_| "error".into());
-                probe
+            let target_family = v
+                .get("family")
+                .and_then(V::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| Uuid::parse_str(s).map_err(|_| invalid()))
+                .transpose()?;
+            let mut sent_results: Vec<V> = Vec::new();
+            let devices = if let Some(fam) = target_family {
+                query(
+                    "SELECT d.family,d.provider,d.endpoint,a.login FROM push_devices d \
+                     JOIN accounts a ON a.id=d.actor WHERE d.family=$1 AND NOT a.disabled LIMIT 1",
+                )
+                .bind(fam)
+                .fetch_all(&app.pool)
+                .await?
+            } else {
+                query(
+                    "SELECT d.family,d.provider,d.endpoint,a.login FROM push_devices d \
+                     JOIN accounts a ON a.id=d.actor WHERE NOT a.disabled \
+                     ORDER BY d.changed DESC LIMIT 2",
+                )
+                .fetch_all(&app.pool)
+                .await?
+            };
+            let mut ntfy_sent = false;
+            let mut fcm_sent = false;
+            let mut ntfy_status = if ntfy_origin.is_some() {
+                "no_registered_device".to_owned()
             } else {
                 "not_configured".to_owned()
             };
-            let fcm_status = if fcm_ready {
-                "configured_requires_device_token"
+            let mut fcm_status = if fcm_ready {
+                "no_registered_device".to_owned()
             } else {
-                "not_configured"
+                "not_configured".to_owned()
             };
+            for d in devices {
+                let fam: Uuid = d.get("family");
+                let prov: String = d.get("provider");
+                let login: String = d.get("login");
+                let res = push::deliver_one(&app, fam, prov.clone(), d.get("endpoint")).await;
+                let summary = match &res {
+                    Ok(s) => format!("sent ({s})"),
+                    Err(e) => format!("failed ({e})"),
+                };
+                if prov == "ntfy" {
+                    ntfy_sent = true;
+                    ntfy_status = format!("{login}: {summary}");
+                } else if prov == "fcm" {
+                    fcm_sent = true;
+                    fcm_status = format!("{login}: {summary}");
+                }
+                sent_results.push(
+                    json!({"family": fam, "login": login, "provider": prov, "result": summary}),
+                );
+            }
+            if !ntfy_sent {
+                if let Some(origin) = ntfy_origin {
+                    let probe = tokio::task::spawn_blocking(move || {
+                        let agent: ureq::Agent = ureq::Agent::config_builder()
+                            .max_redirects(0)
+                            .timeout_global(Some(std::time::Duration::from_secs(5)))
+                            .build()
+                            .into();
+                        match agent.get(&origin).call() {
+                            Ok(resp) => {
+                                format!("origin HTTP {} (no device)", resp.status().as_u16())
+                            }
+                            Err(ureq::Error::StatusCode(c)) => {
+                                format!("origin HTTP {c} (no device)")
+                            }
+                            Err(_) => "origin unreachable".to_owned(),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| "error".into());
+                    ntfy_status = probe;
+                }
+            }
+            let _ = fcm_sent;
             return Ok(Json(json!({
                 "pushTest": {
                     "ntfy": ntfy_status,
-                    "firebase": fcm_status
+                    "firebase": fcm_status,
+                    "devices": sent_results
                 }
             })));
         }
@@ -496,6 +626,11 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
     let log_limit = v["logLimit"].as_i64().unwrap_or(50).clamp(1, 200);
     let log_q = v["logQuery"].as_str().unwrap_or("").trim().to_owned();
     let log_like = format!("%{log_q}%");
+    let log_action = v["logAction"].as_str().unwrap_or("").trim().to_owned();
+    let log_errors_only = v["logErrorsOnly"].as_bool().unwrap_or(false);
+
+    let invites_offset = v["invitesOffset"].as_i64().unwrap_or(0).max(0);
+    let invites_limit = v["invitesLimit"].as_i64().unwrap_or(25).clamp(1, 100);
 
     let total_users: i64 =
         query_scalar("SELECT count(*) FROM accounts WHERE NOT admin AND ($1='' OR login ILIKE $2)")
@@ -522,10 +657,14 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
 
     let total_log: i64 = query_scalar(
         "SELECT count(*) FROM security_events se LEFT JOIN accounts a ON se.actor=a.id \
-         WHERE ($1='' OR se.action ILIKE $2 OR COALESCE(a.login,'system') ILIKE $2)",
+         WHERE ($1='' OR se.action ILIKE $2 OR COALESCE(a.login,'system') ILIKE $2) \
+           AND ($3='' OR se.action=$3) \
+           AND (NOT $4 OR se.action ~* '(fail|err|den|revok|reset|delet|disabl|clear|purge)')",
     )
     .bind(&log_q)
     .bind(&log_like)
+    .bind(&log_action)
+    .bind(log_errors_only)
     .fetch_one(&app.pool)
     .await?;
 
@@ -573,26 +712,37 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
         "SELECT jsonb_build_object('date',se.created,'actor',a.login,'action',se.action,'subject',se.subject) \
          FROM security_events se LEFT JOIN accounts a ON se.actor=a.id \
          WHERE ($3='' OR se.action ILIKE $4 OR COALESCE(a.login,'system') ILIKE $4) \
+           AND ($5='' OR se.action=$5) \
+           AND (NOT $6 OR se.action ~* '(fail|err|den|revok|reset|delet|disabl|clear|purge)') \
          ORDER BY se.seq DESC LIMIT $1 OFFSET $2",
     )
     .bind(log_limit)
     .bind(log_offset)
     .bind(&log_q)
     .bind(&log_like)
+    .bind(&log_action)
+    .bind(log_errors_only)
     .fetch_all(&app.pool)
     .await?;
 
+    let log_actions: Vec<String> =
+        query_scalar("SELECT DISTINCT action FROM security_events ORDER BY action")
+            .fetch_all(&app.pool)
+            .await?;
+
     let invitations: Vec<V> = query_scalar(
         "SELECT jsonb_build_object('digest',digest,'expires',expires) \
-         FROM invitations WHERE expires>now() ORDER BY expires ASC LIMIT 100",
+         FROM invitations WHERE expires>now() ORDER BY expires ASC LIMIT $1 OFFSET $2",
     )
+    .bind(invites_limit)
+    .bind(invites_offset)
     .fetch_all(&app.pool)
     .await?;
 
     let webhook_queue_items: Vec<V> = query_scalar(
         "SELECT jsonb_build_object( \
            'id',wd.id,'webhookName',w.name,'eventName',wd.event_name, \
-           'attempts',wd.attempts,'nextDue',wd.next_due,'lastError',w.last_error \
+           'attempts',wd.attempts,'nextDue',wd.next_due,'lastError',COALESCE(wd.last_error,w.last_error) \
          ) FROM webhook_deliveries wd JOIN webhooks w ON wd.webhook_id=w.id \
          ORDER BY wd.next_due ASC LIMIT 50",
     )
@@ -600,9 +750,22 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
     .await?;
 
     let push_queue_items: Vec<V> = query_scalar(
-        "SELECT jsonb_build_object('root',pw.root,'provider',pd.provider,'attempts',pw.attempts,'due',pw.due) \
-         FROM push_wakes pw JOIN push_devices pd ON pw.family=pd.family \
+        "SELECT jsonb_build_object( \
+           'root',pw.root,'family',pw.family,'projectName',COALESCE(p.name,''),'login',COALESCE(a.login,''), \
+           'provider',pd.provider,'attempts',pw.attempts,'due',pw.due,'lastError',pw.last_error \
+         ) FROM push_wakes pw \
+         JOIN push_devices pd ON pw.family=pd.family \
+         LEFT JOIN accounts a ON pd.actor=a.id \
+         LEFT JOIN projects p ON pw.root=p.id \
          ORDER BY pw.due ASC LIMIT 50",
+    )
+    .fetch_all(&app.pool)
+    .await?;
+
+    let push_devices_list: Vec<V> = query_scalar(
+        "SELECT jsonb_build_object('family',d.family,'login',a.login,'provider',d.provider,'changed',d.changed) \
+         FROM push_devices d JOIN accounts a ON a.id=d.actor WHERE NOT a.disabled \
+         ORDER BY d.changed DESC LIMIT 50",
     )
     .fetch_all(&app.pool)
     .await?;
@@ -701,11 +864,16 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
             "totalDevices": total_devices,
             "logOffset": log_offset,
             "logLimit": log_limit,
-            "totalLog": total_log
+            "totalLog": total_log,
+            "invitesOffset": invites_offset,
+            "invitesLimit": invites_limit,
+            "totalInvites": pending_invitations
         },
         "users": users,
         "devices": devices,
         "invitations": invitations,
+        "pushDevices": push_devices_list,
+        "logActions": log_actions,
         "webhookQueueItems": webhook_queue_items,
         "pushQueueItems": push_queue_items,
         "log": log

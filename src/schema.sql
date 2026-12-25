@@ -217,8 +217,10 @@ CREATE TABLE IF NOT EXISTS push_wakes(
  ticket uuid NOT NULL,
  due timestamptz NOT NULL DEFAULT now(),
  attempts int NOT NULL DEFAULT 0,
+ last_error text,
  PRIMARY KEY(family,root)
 );
+ALTER TABLE push_wakes ADD COLUMN IF NOT EXISTS last_error text;
 CREATE INDEX IF NOT EXISTS push_due ON push_wakes(due);
 
 CREATE TABLE IF NOT EXISTS webhooks(
@@ -244,6 +246,8 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries(
  payload jsonb NOT NULL,
  attempts integer NOT NULL DEFAULT 0,
  next_due timestamptz NOT NULL DEFAULT now(),
+ last_error text,
  created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS last_error text;
 CREATE INDEX IF NOT EXISTS webhook_deliveries_due ON webhook_deliveries(next_due);

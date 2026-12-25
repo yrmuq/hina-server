@@ -322,7 +322,7 @@ pub async fn create_or_share_project(app: &App, a: &Auth, v: &V) -> Reply {
     let root = if let Some(p) = parent {
         query_scalar(
             "SELECT root FROM projects WHERE id=$1 AND deleted_at IS NULL AND name NOT IN ('inbox','date') \
-             AND (owner_id=$2 OR EXISTS(SELECT 1 FROM members m WHERE m.actor=$2 AND m.project=root))",
+             AND (owner_id=$2 OR EXISTS(SELECT 1 FROM members m WHERE m.actor=$2 AND m.project=root AND m.role<>'viewer'))",
         )
         .bind(p)
         .bind(a.uid)
@@ -446,13 +446,14 @@ pub async fn update_project_inner(app: &App, a: &Auth, id: Uuid, v: &V) -> Reply
     let owner: Uuid = row.get("owner_id");
     let root: Uuid = row.get("root");
     let cur_name: String = row.get("name");
-    let is_member: bool =
-        query_scalar("SELECT EXISTS(SELECT 1 FROM members WHERE project=$1 AND actor=$2)")
-            .bind(root)
-            .bind(a.uid)
-            .fetch_one(&mut *tx)
-            .await?;
-    if (owner != a.uid && !is_member) || !a.allows_root(root) {
+    let is_editor_member: bool = query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM members WHERE project=$1 AND actor=$2 AND role<>'viewer')",
+    )
+    .bind(root)
+    .bind(a.uid)
+    .fetch_one(&mut *tx)
+    .await?;
+    if (owner != a.uid && !is_editor_member) || !a.allows_root(root) {
         return Err(denied());
     }
     let name = if let Some(n) = v["name"].as_str() {
@@ -694,7 +695,7 @@ pub async fn update_member_settings(
         a.uid
     };
     let row = query(
-        "SELECT color,notify_create,notify_edit,notify_delete,notify_complete,notify_comment,notify_invite \
+        "SELECT role,color,notify_create,notify_edit,notify_delete,notify_complete,notify_comment,notify_invite \
          FROM members WHERE project=$1 AND actor=$2 FOR UPDATE",
     )
     .bind(root)
@@ -702,6 +703,24 @@ pub async fn update_member_settings(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(not_found)?;
+    let next_role = if let Some(r_val) = v.get("role") {
+        let is_owner: bool =
+            query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id=$1 AND owner_id=$2)")
+                .bind(root)
+                .bind(a.uid)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !is_owner {
+            return Err(denied());
+        }
+        let r = r_val.as_str().ok_or_else(invalid)?;
+        if !matches!(r, "editor" | "viewer") {
+            return Err(invalid());
+        }
+        r.to_owned()
+    } else {
+        row.get("role")
+    };
     let color = v["color"]
         .as_str()
         .map(str::to_owned)
@@ -710,11 +729,12 @@ pub async fn update_member_settings(
         return Err(invalid());
     }
     query(
-        "UPDATE members SET color=$3, notify_create=$4, notify_edit=$5, notify_delete=$6, \
-         notify_complete=$7, notify_comment=$8, notify_invite=$9 WHERE project=$1 AND actor=$2",
+        "UPDATE members SET role=$3, color=$4, notify_create=$5, notify_edit=$6, notify_delete=$7, \
+         notify_complete=$8, notify_comment=$9, notify_invite=$10 WHERE project=$1 AND actor=$2",
     )
     .bind(root)
     .bind(target_actor)
+    .bind(&next_role)
     .bind(&color)
     .bind(
         v["notifyCreate"]
@@ -1085,6 +1105,18 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
     }
     let projects = fetch_projects(&mut tx, a).await?;
     let allowed = |id: Uuid| projects.iter().any(|p| p["id"] == id.to_string());
+    let can_write_proj = |id: Uuid| {
+        projects
+            .iter()
+            .find(|p| p["id"] == id.to_string())
+            .is_some_and(|p| {
+                p["owner"] == a.uid.to_string()
+                    || p["members"].as_array().is_some_and(|ms| {
+                        ms.iter()
+                            .any(|m| m["id"] == a.uid.to_string() && m["role"] != "viewer")
+                    })
+            })
+    };
     if !a.all_projects && !a.scopes.is_empty() && projects.is_empty() {
         return Err(denied());
     }
@@ -1127,7 +1159,7 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
             .fetch_optional(&mut *tx)
             .await?;
         let (old, rev) = if let Some(r) = row {
-            if !allowed(r.get("project")) {
+            if !allowed(r.get("project")) || !can_write_proj(r.get("project")) {
                 return Err(denied());
             }
             (r.get::<V, _>("body"), r.get::<i64, _>("rev"))
@@ -1252,7 +1284,7 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         };
         if let Some(pid) = parent_uuid {
             let parent_proj = validate_parent_chain(&mut tx, id, pid).await?;
-            if !allowed(parent_proj) {
+            if !allowed(parent_proj) || !can_write_proj(parent_proj) {
                 return Err(denied());
             }
             project = parent_proj;
@@ -1261,7 +1293,7 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         } else if let Some(obj) = body.as_object_mut() {
             obj.remove("parent");
         }
-        if !allowed(project) {
+        if !allowed(project) || !can_write_proj(project) {
             return Err(denied());
         }
         // Materialize any legacy inline subtasks into real child task rows.
@@ -1681,13 +1713,25 @@ pub async fn undo_task(app: &App, a: &Auth, task_id: Uuid) -> Reply {
     let mut tx = app.pool.begin().await?;
     let projects = fetch_projects(&mut tx, a).await?;
     let allowed = |id: Uuid| projects.iter().any(|p| p["id"] == id.to_string());
+    let can_write_proj = |id: Uuid| {
+        projects
+            .iter()
+            .find(|p| p["id"] == id.to_string())
+            .is_some_and(|p| {
+                p["owner"] == a.uid.to_string()
+                    || p["members"].as_array().is_some_and(|ms| {
+                        ms.iter()
+                            .any(|m| m["id"] == a.uid.to_string() && m["role"] != "viewer")
+                    })
+            })
+    };
     let row = query("SELECT project, body, rev FROM tasks WHERE id=$1 FOR UPDATE")
         .bind(task_id)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(not_found)?;
     let proj: Uuid = row.get("project");
-    if !allowed(proj) {
+    if !allowed(proj) || !can_write_proj(proj) {
         return Err(denied());
     }
     let mut body: V = row.get("body");

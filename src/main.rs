@@ -6,6 +6,7 @@ mod errors;
 mod media;
 mod proxy_conf;
 mod push;
+mod qr;
 mod repeats;
 mod security;
 mod tasks;

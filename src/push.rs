@@ -162,27 +162,28 @@ pub async fn enqueue(
     Ok(())
 }
 
-async fn deliver(app: &App, family: Uuid, kind: String, data: Vec<u8>) -> bool {
-    let Ok(raw) = unseal(app, &data) else {
-        return false;
-    };
-    let Some(value) = raw.strip_prefix(&format!("push:{family}:")) else {
-        return false;
-    };
+pub async fn deliver_one(
+    app: &App,
+    family: Uuid,
+    kind: String,
+    data: Vec<u8>,
+) -> std::result::Result<String, String> {
+    let raw = unseal(app, &data).map_err(|_| "decrypt_failed".to_owned())?;
+    let value = raw
+        .strip_prefix(&format!("push:{family}:"))
+        .ok_or_else(|| "invalid_binding".to_owned())?;
     if !app.push.valid(&kind, value) {
-        return false;
+        return Err("invalid_endpoint".to_owned());
     }
     let target = value.to_owned();
     let firebase = if kind == "fcm" {
         let Some((account, options)) = app.push.fcm.as_ref() else {
-            return false;
+            return Err("fcm_not_configured".to_owned());
         };
-        let Ok(access) = account
+        let access = account
             .token(&["https://www.googleapis.com/auth/firebase.messaging"])
             .await
-        else {
-            return false;
-        };
+            .map_err(|_| "fcm_auth_failed".to_owned())?;
         Some((options["project"].as_str().unwrap().to_owned(), access))
     } else {
         None
@@ -213,10 +214,15 @@ async fn deliver(app: &App, family: Uuid, kind: String, data: Vec<u8>) -> bool {
                 .header("Content-Type", "application/octet-stream")
                 .send("sync")
         };
-        reply.is_ok_and(|r| r.status().is_success())
+        match reply {
+            Ok(r) if r.status().is_success() => Ok(format!("HTTP {}", r.status().as_u16())),
+            Ok(r) => Err(format!("HTTP {}", r.status().as_u16())),
+            Err(ureq::Error::StatusCode(c)) => Err(format!("HTTP {c}")),
+            Err(_) => Err("network_error".to_owned()),
+        }
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or_else(|_| Err("worker_error".to_owned()))
 }
 
 async fn dispatch(app: &App) -> Result<usize> {
@@ -246,22 +252,42 @@ async fn dispatch(app: &App) -> Result<usize> {
             .bind(root)
             .fetch_optional(&app.pool)
             .await?;
-            let sent = match device {
+            let outcome = match device {
                 Some(d) => tokio::time::timeout(
                     Duration::from_secs(20),
-                    deliver(&app, family, d.get("provider"), d.get("endpoint")),
+                    deliver_one(&app, family, d.get("provider"), d.get("endpoint")),
                 )
                 .await
-                .unwrap_or(false),
-                None => true,
+                .unwrap_or_else(|_| Err("timeout".to_owned())),
+                None => Ok("skipped".to_owned()),
             };
-            if sent || attempts >= 5 {
-                query("DELETE FROM push_wakes WHERE family=$1 AND root=$2 AND ticket=$3")
-                    .bind(family)
-                    .bind(root)
-                    .bind(ticket)
-                    .execute(&app.pool)
-                    .await?;
+            match outcome {
+                Ok(_) => {
+                    query("DELETE FROM push_wakes WHERE family=$1 AND root=$2 AND ticket=$3")
+                        .bind(family)
+                        .bind(root)
+                        .bind(ticket)
+                        .execute(&app.pool)
+                        .await?;
+                }
+                Err(err) if attempts >= 5 => {
+                    let _ = err;
+                    query("DELETE FROM push_wakes WHERE family=$1 AND root=$2 AND ticket=$3")
+                        .bind(family)
+                        .bind(root)
+                        .bind(ticket)
+                        .execute(&app.pool)
+                        .await?;
+                }
+                Err(err) => {
+                    query("UPDATE push_wakes SET last_error=$4 WHERE family=$1 AND root=$2 AND ticket=$3")
+                        .bind(family)
+                        .bind(root)
+                        .bind(ticket)
+                        .bind(&err)
+                        .execute(&app.pool)
+                        .await?;
+                }
             }
             Ok::<_, Error>(())
         });
