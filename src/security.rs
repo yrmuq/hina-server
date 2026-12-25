@@ -27,7 +27,7 @@ impl Gate {
             budget: Default::default(),
         }
     }
-    fn client(&self, h: &HeaderMap, peer: IpAddr) -> Result<IpAddr> {
+    fn client(&self, h: &HeaderMap, peer: IpAddr) -> Result<(IpAddr, bool)> {
         let header = |k: &str| {
             let mut values = h.get_all(k).iter();
             let v = values
@@ -39,13 +39,12 @@ impl Gate {
             }
             Ok(v)
         };
-        if self.admin {
-            let authority = header("host")?
-                .parse::<axum::http::uri::Authority>()
-                .map_err(|_| denied())?;
-            if !matches!(authority.host(), "127.0.0.1" | "localhost" | "[::1]") {
-                return Err(denied());
-            }
+        let host_hdr = header("host")?;
+        let authority = host_hdr
+            .parse::<axum::http::uri::Authority>()
+            .map_err(|_| denied())?;
+        if host_hdr.contains('@') {
+            return Err(denied());
         }
         if h.contains_key("origin") {
             if !self.admin {
@@ -53,8 +52,10 @@ impl Gate {
             }
             let origin = url::Url::parse(header("origin")?).map_err(|_| denied())?;
             if !matches!(origin.scheme(), "http" | "https")
-                || origin.origin().ascii_serialization()
-                    != format!("{}://{}", origin.scheme(), header("host")?)
+                || !origin
+                    .origin()
+                    .ascii_serialization()
+                    .eq_ignore_ascii_case(&format!("{}://{}", origin.scheme(), authority.as_str()))
             {
                 return Err(denied());
             }
@@ -65,20 +66,37 @@ impl Gate {
         {
             return Err(denied());
         }
+        if self.admin {
+            // Trust X-Real-IP and X-Forwarded-Proto only when the configured proxy secret matches.
+            if h.contains_key("x-hina-proxy") {
+                let Some((_, secret)) = &self.proxy else {
+                    return Err(denied());
+                };
+                if !bool::from(secret.as_bytes().ct_eq(header("x-hina-proxy")?.as_bytes())) {
+                    return Err(denied());
+                }
+                let https = h
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v == "https");
+                return Ok((header("x-real-ip")?.parse().map_err(|_| denied())?, https));
+            }
+            return Ok((peer, false));
+        }
         if let Some((host, secret)) = &self.proxy {
-            if !host.eq_ignore_ascii_case(header("host")?)
+            if !host.eq_ignore_ascii_case(host_hdr)
                 || header("x-forwarded-proto")? != "https"
                 || !bool::from(secret.as_bytes().ct_eq(header("x-hina-proxy")?.as_bytes()))
             {
                 return Err(denied());
             }
-            return header("x-real-ip")?.parse().map_err(|_| denied());
+            return Ok((header("x-real-ip")?.parse().map_err(|_| denied())?, true));
         }
-        Ok(peer)
+        Ok((peer, false))
     }
 }
 pub async fn limit(pool: &PgPool, key: &str, max: i32) -> Result<()> {
-    let count:i32=query_scalar("INSERT INTO login_limits AS l VALUES($1,now(),1)
+    let count:i32=query_scalar("INSERT INTO login_limits AS l(bucket,started,attempts) VALUES($1,now(),1)
         ON CONFLICT(bucket) DO UPDATE SET
         started=CASE WHEN l.started<=now()-interval '1 minute' THEN now() ELSE l.started END,
         attempts=CASE WHEN l.started<=now()-interval '1 minute' THEN 1 ELSE l.attempts+1 END RETURNING attempts")
@@ -88,19 +106,71 @@ pub async fn limit(pool: &PgPool, key: &str, max: i32) -> Result<()> {
     }
     Ok(())
 }
+pub async fn check_lock(pool: &PgPool, key: &str) -> Result<()> {
+    let locked: Option<bool> = query_scalar(
+        "SELECT COALESCE(locked_until > now(), false) FROM login_limits WHERE bucket=$1",
+    )
+    .bind(digest(key))
+    .fetch_optional(pool)
+    .await?;
+    if locked == Some(true) {
+        return Err(busy());
+    }
+    Ok(())
+}
+pub async fn record_failure(
+    pool: &PgPool,
+    key: &str,
+    max_free: i32,
+    base_secs: i64,
+    max_secs: i64,
+) -> Result<bool> {
+    let bucket = digest(key);
+    let attempts: i32 = query_scalar(
+        "INSERT INTO login_limits AS l(bucket,started,attempts,locked_until) VALUES($1,now(),1,NULL)
+         ON CONFLICT(bucket) DO UPDATE SET
+         started=CASE WHEN l.started<=now()-interval '1 hour' AND (l.locked_until IS NULL OR l.locked_until<=now()-interval '1 hour') THEN now() ELSE l.started END,
+         attempts=CASE WHEN l.started<=now()-interval '1 hour' AND (l.locked_until IS NULL OR l.locked_until<=now()-interval '1 hour') THEN 1 ELSE l.attempts+1 END,
+         locked_until=CASE WHEN l.started<=now()-interval '1 hour' AND (l.locked_until IS NULL OR l.locked_until<=now()-interval '1 hour') THEN NULL ELSE l.locked_until END
+         RETURNING attempts",
+    )
+    .bind(&bucket)
+    .fetch_one(pool)
+    .await?;
+    if attempts < max_free {
+        return Ok(false);
+    }
+    let exp = (attempts - max_free).min(10) as u32;
+    let secs = base_secs.saturating_mul(1i64 << exp).min(max_secs);
+    query("UPDATE login_limits SET locked_until=now() + make_interval(secs => $2) WHERE bucket=$1")
+        .bind(&bucket)
+        .bind(secs as f64)
+        .execute(pool)
+        .await?;
+    Ok(true)
+}
+pub async fn clear_limit(pool: &PgPool, key: &str) {
+    let _ = query("DELETE FROM login_limits WHERE bucket=$1")
+        .bind(digest(key))
+        .execute(pool)
+        .await;
+}
 pub async fn guard(
     State(g): State<Gate>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     req: Request,
     next: Next,
 ) -> Response {
+    let mut via_https = false;
     let mut res = async {
         let _slot = if req.uri().path() == "/api/v1/watch" {
             g.watch.try_acquire().map_err(|_| busy())?
         } else {
             g.slots.try_acquire().map_err(|_| busy())?
         };
-        let ip = g.client(req.headers(), addr.ip())?.to_canonical();
+        let (raw_ip, https) = g.client(req.headers(), addr.ip())?;
+        via_https = https;
+        let ip = raw_ip.to_canonical();
         let ip = match ip {
             IpAddr::V6(v) => IpAddr::V6((u128::from(v) & (u128::MAX << 64)).into()),
             _ => ip,
@@ -147,7 +217,12 @@ pub async fn guard(
             path,
             "/api/v1/login" | "/login" | "/api/v1/refresh" | "/api/v1/identity/verify"
         ) {
-            limit(&g.pool, &format!("ip:{}:{ip}:{path}", g.admin), 30).await?;
+            if g.admin && path == "/login" {
+                check_lock(&g.pool, &format!("admin_fail_ip:{ip}")).await?;
+                limit(&g.pool, &format!("ip:true:{ip}:{path}"), 10).await?;
+            } else {
+                limit(&g.pool, &format!("ip:{}:{ip}:{path}", g.admin), 30).await?;
+            }
         }
         let login = matches!(path, "/api/v1/login" | "/login");
         let res = tokio::time::timeout(std::time::Duration::from_secs(30), next.run(req))
@@ -162,6 +237,18 @@ pub async fn guard(
                 })
                 .execute(&g.pool)
                 .await?;
+            if g.admin {
+                if record_failure(&g.pool, &format!("admin_fail_ip:{ip}"), 5, 60, 3600)
+                    .await
+                    .unwrap_or(false)
+                {
+                    let _ = query("INSERT INTO security_events(action) VALUES('admin_lockout')")
+                        .execute(&g.pool)
+                        .await;
+                }
+            }
+        } else if login && g.admin && res.status() == StatusCode::OK {
+            clear_limit(&g.pool, &format!("admin_fail_ip:{ip}")).await;
         }
         Ok(res)
     }
@@ -172,7 +259,20 @@ pub async fn guard(
     h.insert("referrer-policy", "no-referrer".parse().unwrap());
     h.insert("x-frame-options", "DENY".parse().unwrap());
     h.insert("x-content-type-options", "nosniff".parse().unwrap());
-    if g.proxy.is_some() {
+    if g.admin {
+        h.insert("cross-origin-opener-policy", "same-origin".parse().unwrap());
+        h.insert(
+            "cross-origin-resource-policy",
+            "same-origin".parse().unwrap(),
+        );
+        h.insert(
+            "permissions-policy",
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+                .parse()
+                .unwrap(),
+        );
+    }
+    if via_https {
         h.insert(
             "strict-transport-security",
             "max-age=31536000".parse().unwrap(),
@@ -609,7 +709,7 @@ pub async fn cleanup(app: App) {
              DELETE FROM device_proofs d WHERE NOT EXISTS(SELECT 1 FROM refresh_tokens r WHERE r.family=d.family AND NOT r.used AND r.expires>now()); \
              DELETE FROM push_devices d WHERE NOT EXISTS(SELECT 1 FROM refresh_tokens r WHERE r.family=d.family AND NOT r.used AND r.expires>now()); \
              DELETE FROM invitations WHERE expires<=now(); \
-             DELETE FROM login_limits WHERE started<now()-interval '5 minutes'; \
+             DELETE FROM login_limits WHERE started<now()-interval '2 hours' AND (locked_until IS NULL OR locked_until<now()); \
              DELETE FROM events WHERE created<now()-interval '90 days';",
         )
         .execute(&app.pool)

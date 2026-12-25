@@ -181,6 +181,7 @@ CREATE TABLE IF NOT EXISTS login_limits (
  started timestamptz NOT NULL,
  attempts integer NOT NULL
 );
+ALTER TABLE login_limits ADD COLUMN IF NOT EXISTS locked_until timestamptz;
 
 CREATE INDEX IF NOT EXISTS by_membership ON members(actor,project);
 CREATE UNIQUE INDEX IF NOT EXISTS single_admin ON accounts(admin) WHERE admin;

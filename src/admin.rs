@@ -260,6 +260,7 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
             return Ok(Json(json!({"recoveryCode": code})));
         }
         Some("change_admin_password") => {
+            security::limit(&app.pool, &format!("admin_cred:{operator}"), 5).await?;
             let cur_pw = v["currentPassword"]
                 .as_str()
                 .ok_or_else(invalid)?
@@ -296,10 +297,26 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
             .await
             .map_err(|_| invalid())?;
             if !pw_ok {
+                let _ =
+                    query("INSERT INTO security_events(actor,action) VALUES($1,'admin_denied')")
+                        .bind(operator)
+                        .execute(&app.pool)
+                        .await;
                 return Err(unauthorized());
             }
             let cur_secret = unseal(&app, &row.get::<Vec<u8>, _>("secret"))?;
-            let step = verify(cur_secret, cur_code)?;
+            let step = match verify(cur_secret, cur_code) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = query(
+                        "INSERT INTO security_events(actor,action) VALUES($1,'admin_denied')",
+                    )
+                    .bind(operator)
+                    .execute(&app.pool)
+                    .await;
+                    return Err(e);
+                }
+            };
             let updated_step =
                 query("UPDATE accounts SET last_step=$2 WHERE id=$1 AND last_step<$2 AND admin")
                     .bind(operator)
@@ -308,6 +325,11 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
                     .await?
                     .rows_affected();
             if updated_step != 1 {
+                let _ =
+                    query("INSERT INTO security_events(actor,action) VALUES($1,'admin_denied')")
+                        .bind(operator)
+                        .execute(&app.pool)
+                        .await;
                 return Err(unauthorized());
             }
             if !new_pw.is_empty() {

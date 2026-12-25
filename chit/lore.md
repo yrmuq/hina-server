@@ -7,7 +7,7 @@
 
 ## External Compatibility Constraints
 
-- Trust client addresses only behind the explicitly configured proxy (`HINA_PUBLIC_HOST` + `HINA_PROXY_KEY`). Keep admin on loopback and reject privileged database roles in proxy mode.
+- Trust client addresses only behind the explicitly configured proxy (`HINA_PUBLIC_HOST` + `HINA_PROXY_KEY`). Reject privileged database roles in proxy mode. Admin (`17841`) accepts LAN and domain `Host` values directly while keeping strict `Origin`/`Sec-Fetch-Site`/COOP/CORP checks, constant-time `X-Hina-Proxy` verification when present (with HSTS only on verified HTTPS), and escalating IP and TOTP-after-password lockouts in `login_limits.locked_until`.
 - Revoke a device family when a rotated refresh credential is reused. Keep event metadata separate from task content and credentials.
 - Allow non-expiring sessions (`expires IS NULL`) exclusively for integration tokens (`api`/`mcp`) when explicitly requested; native and admin sessions always expire.
 - Store subtasks as full-fledged rows in `tasks` linked via `parent` with cycle checks; subtasks may live in their own project (requiring read access to the parent and write access to the subtask's project), while same-project descendants cascade on move/trash/restore. Legacy inline `subtasks` arrays auto-migrate on startup and on incoming writes.

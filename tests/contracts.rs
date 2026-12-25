@@ -1677,6 +1677,110 @@ fn full_server_contracts() {
         None,
     );
 
+    // Admin panel accepts LAN/domain Host headers while keeping CSRF, proxy-spoof, and lockout guards.
+    let panel_url = format!("http://{}/", client.panel);
+    let lan_resp = client
+        .agent
+        .get(&panel_url)
+        .header("Host", "192.168.1.50:17841")
+        .call()
+        .unwrap();
+    assert_eq!(lan_resp.status().as_u16(), 200);
+    assert_eq!(
+        lan_resp
+            .headers()
+            .get("cross-origin-opener-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("same-origin")
+    );
+    assert!(
+        lan_resp
+            .headers()
+            .get("strict-transport-security")
+            .is_none()
+    );
+
+    let dom_resp = client
+        .agent
+        .get(&panel_url)
+        .header("Host", "admin.example.com")
+        .call()
+        .unwrap();
+    assert_eq!(dom_resp.status().as_u16(), 200);
+
+    let panel_login = format!("http://{}/login", client.panel);
+    assert_eq!(
+        client
+            .agent
+            .get(&panel_url)
+            .header("Host", "user@127.0.0.1")
+            .call()
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+    assert_eq!(
+        client
+            .agent
+            .post(&panel_login)
+            .header("Host", "admin.example.com")
+            .header("Origin", "https://evil.example")
+            .send_json(
+                json!({"login": admin_login, "password": "wrongpassword123", "code": "000000"})
+            )
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+    assert_eq!(
+        client
+            .agent
+            .post(&panel_login)
+            .header("Host", "admin.example.com")
+            .header("Sec-Fetch-Site", "cross-site")
+            .send_json(
+                json!({"login": admin_login, "password": "wrongpassword123", "code": "000000"})
+            )
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+    assert_eq!(
+        client
+            .agent
+            .post(&panel_login)
+            .header("X-Hina-Proxy", "spoofed")
+            .send_json(
+                json!({"login": admin_login, "password": "wrongpassword123", "code": "000000"})
+            )
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+    // The earlier TOTP replay check was failed admin login #1 from 127.0.0.1.
+    for i in 0..5 {
+        let code = client
+            .agent
+            .post(&panel_login)
+            .header("Host", "192.168.1.50:17841")
+            .header("Origin", "http://192.168.1.50:17841")
+            .send_json(
+                json!({"login": admin_login, "password": "wrongpassword123", "code": "000000"}),
+            )
+            .unwrap()
+            .status()
+            .as_u16();
+        assert_eq!(
+            code,
+            if i < 4 { 401 } else { 429 },
+            "admin lockout step {i}"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&data_dir);
     println!("OK native Rust server contract suite passed");
 }

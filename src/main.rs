@@ -174,7 +174,12 @@ async fn authenticate(app: App, c: Credentials, admin: bool) -> Reply {
     {
         return Err(invalid());
     }
-    security::limit(&app.pool, &format!("login:{admin}:{login}"), 8).await?;
+    security::limit(
+        &app.pool,
+        &format!("login:{admin}:{login}"),
+        if admin { 20 } else { 8 },
+    )
+    .await?;
     let mut tx = app.pool.begin().await?;
     let mut new_recovery_codes: Option<Vec<String>> = None;
     let uid = if let Some(invite) = c.invite {
@@ -256,9 +261,35 @@ async fn authenticate(app: App, c: Credentials, admin: bool) -> Reply {
                 return Err(unauthorized());
             }
         } else {
+            if admin {
+                security::check_lock(&app.pool, &format!("admin_totp_fail:{login}")).await?;
+            }
             let blob: Vec<u8> = row.get("secret");
             let secret = unseal(&app, &blob)?;
-            let step = verify(secret, &c.code)?;
+            let step = match verify(secret, &c.code) {
+                Ok(s) => s,
+                Err(e) => {
+                    if admin {
+                        if security::record_failure(
+                            &app.pool,
+                            &format!("admin_totp_fail:{login}"),
+                            5,
+                            300,
+                            1800,
+                        )
+                        .await
+                        .unwrap_or(false)
+                        {
+                            let _ = query(
+                                "INSERT INTO security_events(action) VALUES('admin_lockout')",
+                            )
+                            .execute(&app.pool)
+                            .await;
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             if query(
                 "UPDATE accounts SET last_step=$2 WHERE id=$1 AND last_step<$2 AND NOT disabled",
             )
@@ -269,7 +300,27 @@ async fn authenticate(app: App, c: Credentials, admin: bool) -> Reply {
             .rows_affected()
                 != 1
             {
+                if admin {
+                    if security::record_failure(
+                        &app.pool,
+                        &format!("admin_totp_fail:{login}"),
+                        5,
+                        300,
+                        1800,
+                    )
+                    .await
+                    .unwrap_or(false)
+                    {
+                        let _ =
+                            query("INSERT INTO security_events(action) VALUES('admin_lockout')")
+                                .execute(&app.pool)
+                                .await;
+                    }
+                }
                 return Err(unauthorized());
+            }
+            if admin {
+                security::clear_limit(&app.pool, &format!("admin_totp_fail:{login}")).await;
             }
         }
         id
@@ -498,8 +549,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if command.is_some() {
         return Err("Unknown server command".into());
     }
-    let gate = security::Gate::new(app.pool.clone(), false, proxy);
-    let internal = security::Gate::new(app.pool.clone(), true, None);
+    let gate = security::Gate::new(app.pool.clone(), false, proxy.clone());
+    let internal = security::Gate::new(app.pool.clone(), true, proxy);
     tokio::spawn(security::cleanup(app.clone()));
     tokio::spawn(push::worker(app.clone()));
     tokio::spawn(webhooks::worker(app.clone()));
@@ -599,7 +650,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     [
                         (
                             "content-security-policy",
-                            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; style-src 'unsafe-inline'",
+                            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; style-src 'unsafe-inline'",
                         ),
                         ("cache-control", "no-store"),
                     ],
