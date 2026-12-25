@@ -9,4 +9,5 @@
 
 - Trust client addresses only behind the explicitly configured proxy (`HINA_PUBLIC_HOST` + `HINA_PROXY_KEY`). Keep admin on loopback and reject privileged database roles in proxy mode.
 - Revoke a device family when a rotated refresh credential is reused. Keep event metadata separate from task content and credentials.
+- Allow non-expiring sessions (`expires IS NULL`) exclusively for integration tokens (`api`/`mcp`) when explicitly requested; native and admin sessions always expire.
 - A wake notification is a hint. Recheck project membership when fetching data and periodically refresh even if no hint was received.

@@ -24,7 +24,7 @@ pub async fn list_grants(State(app): State<App>, h: HeaderMap) -> Reply {
            'id',family,'name',label,'kind',kind,'scope',scope,'scopes',COALESCE(scopes,'{}'::uuid[]), \
            'allProjects',all_projects,'permissions',COALESCE(permissions,'{}'::text[]), \
            'write',writable,'issued',issued,'expires',expires,'lastUsedAt',last_used_at \
-         ) FROM sessions WHERE actor=$1 AND kind IN ('api','mcp') AND expires>now() ORDER BY issued DESC",
+         ) FROM sessions WHERE actor=$1 AND kind IN ('api','mcp') AND (expires IS NULL OR expires>now()) ORDER BY issued DESC",
     )
     .bind(a.uid)
     .fetch_all(&app.pool)
@@ -74,10 +74,22 @@ pub async fn grants(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
     if name.is_empty() || name.len() > 80 || name.chars().any(char::is_control) {
         return Err(invalid());
     }
-    let expires_days = v["expiresInDays"].as_i64().unwrap_or(90);
-    if !(1..=365).contains(&expires_days) {
-        return Err(invalid());
-    }
+    let never_expires = match v.get("neverExpires") {
+        None => v.get("expiresInDays").is_some_and(V::is_null),
+        Some(V::Bool(b)) => *b,
+        Some(_) => return Err(invalid()),
+    };
+    let expires_days: Option<i64> = if never_expires {
+        None
+    } else if let Some(raw) = v.get("expiresInDays") {
+        let d = raw.as_i64().ok_or_else(invalid)?;
+        if !(1..=365).contains(&d) {
+            return Err(invalid());
+        }
+        Some(d)
+    } else {
+        Some(90)
+    };
     let all_projects = v["allProjects"].as_bool().unwrap_or(false);
     let mut scopes: Vec<Uuid> = Vec::new();
     if !all_projects {
@@ -170,11 +182,11 @@ pub async fn grants(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
     let primary_scope = scopes.first().map(Uuid::to_string);
     query(
         "INSERT INTO sessions(digest,actor,expires,kind,scope,writable,family,label,scopes,permissions,all_projects) \
-         VALUES($1,$2,now() + make_interval(days => $3),$4,$5,$6,$7,$8,$9,$10,$11)",
+         VALUES($1,$2,CASE WHEN $3::int IS NULL THEN NULL ELSE now() + make_interval(days => $3::int) END,$4,$5,$6,$7,$8,$9,$10,$11)",
     )
     .bind(digest(&key))
     .bind(a.uid)
-    .bind(expires_days as i32)
+    .bind(expires_days.map(|d| d as i32))
     .bind(kind)
     .bind(&primary_scope)
     .bind(writable)
@@ -195,7 +207,8 @@ pub async fn grants(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
         "projectIds": scopes,
         "allProjects": all_projects,
         "permissions": permissions,
-        "expiresInDays": expires_days
+        "expiresInDays": expires_days,
+        "neverExpires": expires_days.is_none()
     })))
 }
 
@@ -650,7 +663,7 @@ pub async fn openapi() -> Json<V> {
             "/api/v1/preferences": {"get": {"summary": "Get synced user preferences"}, "patch": {"summary": "Update synced user preferences"}},
             "/api/v1/uploads/{project}": {"post": {"summary": "Upload image attachment (returns uploadId and generates thumbnail)"}},
             "/api/v1/images/{id}": {"get": {"summary": "Download authorized image attachment (?thumb=1 for thumbnail)"}},
-            "/api/v1/grants": {"get": {"summary": "List integration tokens"}, "post": {"summary": "Create scoped API/MCP token or revoke all"}},
+            "/api/v1/grants": {"get": {"summary": "List integration tokens"}, "post": {"summary": "Create scoped API/MCP token (supports neverExpires: true) or revoke all"}},
             "/api/v1/grants/{id}": {"delete": {"summary": "Revoke specific integration token"}},
             "/api/v1/webhooks": {"get": {"summary": "List outgoing webhooks"}, "post": {"summary": "Register HMAC-SHA256 signed webhook"}},
             "/api/v1/webhooks/{id}": {"delete": {"summary": "Delete webhook"}},

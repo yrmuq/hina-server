@@ -32,12 +32,13 @@ CREATE TABLE IF NOT EXISTS invitations(digest text PRIMARY KEY, expires timestam
 CREATE TABLE IF NOT EXISTS sessions(
  digest text PRIMARY KEY,
  actor uuid REFERENCES accounts NOT NULL,
- expires timestamptz NOT NULL,
+ expires timestamptz,
  kind text NOT NULL,
  scope text,
  writable boolean NOT NULL DEFAULT false
 );
 CREATE INDEX IF NOT EXISTS by_actor ON sessions(actor);
+ALTER TABLE sessions ALTER COLUMN expires DROP NOT NULL;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS family uuid;
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS issued timestamptz NOT NULL DEFAULT now();
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS label text NOT NULL DEFAULT '';

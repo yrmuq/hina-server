@@ -328,7 +328,7 @@ pub async fn auth(app: &App, h: &HeaderMap, realm: &str) -> Result<Auth> {
         "SELECT actor,kind,scope,scopes,permissions,all_projects,writable,family,\
          issued>now()-interval '5 minutes' AS fresh \
          FROM sessions JOIN accounts ON actor=id \
-         WHERE digest=$1 AND expires>now() AND NOT disabled AND admin=$2",
+         WHERE digest=$1 AND (expires>now() OR (expires IS NULL AND kind IN ('api','mcp'))) AND NOT disabled AND admin=$2",
     )
     .bind(&dig)
     .bind(realm == "admin")

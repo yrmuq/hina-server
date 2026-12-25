@@ -818,6 +818,69 @@ fn full_server_contracts() {
     );
     assert!(closed["successor"].is_string());
 
+    // Non-expiring API & MCP integration tokens
+    client.call(
+        "POST",
+        "/api/v1/grants",
+        Some(&json!({"allProjects": true, "kind": "api", "name": "bad", "neverExpires": "yes"})),
+        &alice,
+        400,
+        false,
+        None,
+    );
+    client.call(
+        "POST",
+        "/api/v1/grants",
+        Some(&json!({"allProjects": true, "kind": "api", "name": "bad0", "expiresInDays": 0})),
+        &alice,
+        400,
+        false,
+        None,
+    );
+    let perm_res = client.call(
+        "POST",
+        "/api/v1/grants",
+        Some(&json!({"allProjects": true, "kind": "api", "write": true, "name": "n8n-perm", "neverExpires": true})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(perm_res["neverExpires"], true);
+    assert!(perm_res["expiresInDays"].is_null());
+    let perm_tok = perm_res["token"].as_str().unwrap().to_owned();
+    let perm_id = perm_res["id"].as_str().unwrap().to_owned();
+    let perm_mcp = client.call(
+        "POST",
+        "/api/v1/grants",
+        Some(&json!({"project": project, "kind": "mcp", "write": false, "name": "mcp-perm", "expiresInDays": null})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(perm_mcp["neverExpires"], true);
+    let perm_mcp_tok = perm_mcp["token"].as_str().unwrap().to_owned();
+    let perm_mcp_id = perm_mcp["id"].as_str().unwrap().to_owned();
+    client.call("GET", "/api/v1/tasks", None, &perm_tok, 200, false, None);
+    client.call(
+        "POST",
+        "/mcp",
+        Some(&json!({"id": 1, "method": "tools/list"})),
+        &perm_mcp_tok,
+        200,
+        false,
+        None,
+    );
+    let listed_grants = client.call("GET", "/api/v1/grants", None, &alice, 200, false, None);
+    let listed_perm = listed_grants["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["id"] == perm_id)
+        .unwrap();
+    assert!(listed_perm["expires"].is_null());
+
     // Admin settings, trash purge, revocation, rate limits, reset-admin
     let report = client.call(
         "POST",
@@ -829,7 +892,42 @@ fn full_server_contracts() {
         None,
     );
     assert_eq!(report["status"]["serverId"], server_id);
+    assert!(
+        report["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == perm_id && d["expires"].is_null())
+    );
     assert_eq!(report["settings"]["trashRetentionDays"], 30);
+    client.call(
+        "DELETE",
+        &format!("/api/v1/grants/{perm_id}"),
+        None,
+        &alice,
+        200,
+        false,
+        None,
+    );
+    client.call("GET", "/api/v1/tasks", None, &perm_tok, 401, false, None);
+    client.call(
+        "DELETE",
+        &format!("/api/v1/grants/{perm_mcp_id}"),
+        None,
+        &alice,
+        200,
+        false,
+        None,
+    );
+    client.call(
+        "POST",
+        "/mcp",
+        Some(&json!({"id": 1, "method": "tools/list"})),
+        &perm_mcp_tok,
+        401,
+        false,
+        None,
+    );
     let updated = client.call(
         "POST",
         "/manage",

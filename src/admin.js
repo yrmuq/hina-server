@@ -44,7 +44,8 @@ const I18N = {
     copy_invite: "One-time invitation code (auto-clears in 60s):",
     purged_msg: "Expired trash items purged:",
     saved_msg: "Settings saved",
-    confirm_op: "Confirm action?"
+    confirm_op: "Confirm action?",
+    never_expires: "no expiration"
   },
   ru: {
     subtitle: "Администрирование",
@@ -91,7 +92,8 @@ const I18N = {
     copy_invite: "Одноразовый код приглашения (скроется через 60 сек):",
     purged_msg: "Удалено просроченных записей из корзины:",
     saved_msg: "Настройки сохранены",
-    confirm_op: "Подтвердить действие?"
+    confirm_op: "Подтвердить действие?",
+    never_expires: "без срока"
   }
 };
 
@@ -277,7 +279,8 @@ function renderPanel() {
       meta.className = "meta";
       const perms = Array.isArray(d.permissions) && d.permissions.length ? d.permissions.join(", ") : (d.write ? "read/write" : "read-only");
       const lastUsed = d.lastUsedAt ? " · used " + new Date(d.lastUsedAt).toLocaleString() : "";
-      meta.textContent = `${perms} · exp ${new Date(d.expires).toLocaleString()}${lastUsed}`;
+      const exp = d.expires ? "exp " + new Date(d.expires).toLocaleString() : t("never_expires");
+      meta.textContent = `${perms} · ${exp}${lastUsed}`;
       info.append(main, meta);
       const btn = document.createElement("button");
       btn.className = "danger";

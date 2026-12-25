@@ -552,7 +552,7 @@ pub async fn purge_expired_trash(app: &App) -> Result<u64> {
 pub async fn cleanup(app: App) {
     loop {
         if raw_sql(
-            "DELETE FROM sessions WHERE expires<=now(); \
+            "DELETE FROM sessions WHERE expires IS NOT NULL AND expires<=now(); \
              DELETE FROM refresh_tokens WHERE expires<=now(); \
              DELETE FROM device_proofs d WHERE NOT EXISTS(SELECT 1 FROM refresh_tokens r WHERE r.family=d.family AND NOT r.used AND r.expires>now()); \
              DELETE FROM push_devices d WHERE NOT EXISTS(SELECT 1 FROM refresh_tokens r WHERE r.family=d.family AND NOT r.used AND r.expires>now()); \

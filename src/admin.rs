@@ -136,7 +136,7 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
            'usedBytes',COALESCE((SELECT sum(size_bytes)::bigint FROM images WHERE actor=a.id),0), \
            'projects',COALESCE((SELECT count(*) FROM projects WHERE owner_id=a.id AND deleted_at IS NULL),0), \
            'tasks',COALESCE((SELECT count(*) FROM tasks t JOIN projects p ON p.id=t.project WHERE p.owner_id=a.id AND t.deleted_at IS NULL),0), \
-           'sessions',(SELECT count(*) FROM sessions WHERE actor=a.id AND expires>now()) \
+           'sessions',(SELECT count(*) FROM sessions WHERE actor=a.id AND (expires>now() OR (expires IS NULL AND kind IN ('api','mcp')))) \
          ) FROM accounts a WHERE NOT a.admin ORDER BY a.login",
     )
     .fetch_all(&app.pool)
@@ -148,7 +148,7 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
            SELECT family,actor,label,'native' AS kind,expires,NULL AS scope,NULL::text[] AS permissions,true AS writable,NULL::timestamptz AS last_used_at FROM refresh_tokens WHERE NOT used \
            UNION ALL \
            SELECT family,actor,label,kind,expires,scope,permissions,writable,last_used_at FROM sessions WHERE kind IN ('api','mcp') \
-         ) d JOIN accounts ON actor=id WHERE expires>now() ORDER BY login,expires",
+         ) d JOIN accounts ON actor=id WHERE (expires>now() OR (expires IS NULL AND kind IN ('api','mcp'))) ORDER BY login,expires ASC NULLS LAST",
     )
     .fetch_all(&app.pool)
     .await?;
