@@ -551,6 +551,10 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             patch(tasks::patch_project).delete(tasks::delete_project),
         )
         .route(
+            "/api/v1/projects/{id}/restore",
+            post(tasks::restore_project),
+        )
+        .route(
             "/api/v1/projects/{id}/member",
             patch(tasks::update_member_settings),
         )

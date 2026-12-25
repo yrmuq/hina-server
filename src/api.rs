@@ -680,6 +680,7 @@ pub async fn openapi() -> Json<V> {
             "/api/v1/watch": {"post": {"summary": "Long-poll change notification"}},
             "/api/v1/projects": {"get": {"summary": "List accessible projects (?archived=true|false)"}, "post": {"summary": "Create project or manage sharing"}},
             "/api/v1/projects/{id}": {"patch": {"summary": "Update project metadata"}, "delete": {"summary": "Soft-delete project into trash"}},
+            "/api/v1/projects/{id}/restore": {"post": {"summary": "Restore soft-deleted project and its tasks from trash"}},
             "/api/v1/projects/{id}/member": {"patch": {"summary": "Update per-project member color and notification toggles"}},
             "/api/v1/tasks": {"get": {"summary": "List or filter tasks (?project=&tag=&q=&view=&limit=&offset=)"}, "post": {"summary": "Create task (supports Idempotency-Key)"}},
             "/api/v1/tasks/{id}": {"get": {"summary": "Get task by ID"}, "patch": {"summary": "Update task"}, "delete": {"summary": "Move task to trash"}},

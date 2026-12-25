@@ -583,17 +583,88 @@ pub async fn delete_project(State(app): State<App>, Path(id): Path<Uuid>, h: Hea
         .bind(&sub_ids)
         .execute(&mut *tx)
         .await?;
-    query(
+    let trashed_rows = query(
         "UPDATE tasks SET deleted_at=COALESCE(deleted_at,now()), \
          body=jsonb_set(body,'{deleted}','true'::jsonb,true), rev=rev+1, updated=now() \
-         WHERE project=ANY($1)",
+         WHERE project=ANY($1) RETURNING project, id",
     )
     .bind(&sub_ids)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    let mut writes = delta::Writes::default();
+    for r in trashed_rows {
+        writes.record(r.get("project"), r.get("id"));
+    }
+    writes.commit(&mut tx).await?;
     tx.commit().await?;
     let _ = app.updates.send(root);
     Ok(Json(json!({"ok": true, "deleted": sub_ids.len()})))
+}
+
+pub async fn restore_project(State(app): State<App>, Path(id): Path<Uuid>, h: HeaderMap) -> Reply {
+    let a = project_actor(&app, &h).await?;
+    if !a.can("projects:write") {
+        return Err(denied());
+    }
+    let mut tx = app.pool.begin().await?;
+    let row = query(
+        "SELECT owner_id,parent,root FROM projects WHERE id=$1 AND deleted_at IS NOT NULL FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(not_found)?;
+    let owner: Uuid = row.get("owner_id");
+    let parent: Option<Uuid> = row.get("parent");
+    let root: Uuid = row.get("root");
+    if owner != a.uid || !a.allows_root(root) {
+        return Err(denied());
+    }
+    // Detach restored subproject if its parent project is still trashed.
+    if let Some(pid) = parent {
+        let par_deleted: bool =
+            query_scalar("SELECT deleted_at IS NOT NULL FROM projects WHERE id=$1")
+                .bind(pid)
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or(true);
+        if par_deleted {
+            query("UPDATE projects SET parent=NULL WHERE id=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    let sub_ids: Vec<Uuid> = query_scalar(
+        "WITH RECURSIVE tree AS ( \
+           SELECT id FROM projects WHERE id=$1 \
+           UNION ALL \
+           SELECT p.id FROM projects p JOIN tree t ON p.parent=t.id \
+         ) SELECT id FROM tree",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    query("UPDATE projects SET deleted_at=NULL, updated_at=now() WHERE id=ANY($1)")
+        .bind(&sub_ids)
+        .execute(&mut *tx)
+        .await?;
+    let restored_rows = query(
+        "UPDATE tasks SET deleted_at=NULL, \
+         body=jsonb_set(body,'{deleted}','false'::jsonb,true) - 'deletedAt', rev=rev+1, updated=now() \
+         WHERE project=ANY($1) RETURNING project, id",
+    )
+    .bind(&sub_ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut writes = delta::Writes::default();
+    for r in restored_rows {
+        writes.record(r.get("project"), r.get("id"));
+    }
+    writes.commit(&mut tx).await?;
+    tx.commit().await?;
+    let _ = app.updates.send(root);
+    Ok(Json(json!({"ok": true, "restored": sub_ids.len()})))
 }
 
 pub async fn update_member_settings(

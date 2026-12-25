@@ -1108,6 +1108,165 @@ fn full_server_contracts() {
             .iter()
             .any(|p| p["id"] == arch_proj)
     );
+    // Delete & restore project (plus its tasks) via server API
+    let del_task_id = client.call(
+        "POST",
+        "/api/v1/tasks",
+        Some(&json!({"title": "InsideDeletedProj", "project": arch_proj})),
+        &move_tok,
+        200,
+        false,
+        None,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client.call(
+        "DELETE",
+        &format!("/api/v1/projects/{arch_proj}"),
+        None,
+        &alice,
+        200,
+        false,
+        None,
+    );
+    let after_del_projs = client.call("GET", "/api/v1/projects", None, &alice, 200, false, None);
+    assert!(
+        after_del_projs["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["id"] != arch_proj)
+    );
+    client.call(
+        "POST",
+        &format!("/api/v1/projects/{arch_proj}/restore"),
+        Some(&json!({})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    let after_res_projs = client.call("GET", "/api/v1/projects", None, &alice, 200, false, None);
+    assert!(
+        after_res_projs["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == arch_proj)
+    );
+    let restored_inner = client.call(
+        "GET",
+        &format!("/api/v1/tasks/{del_task_id}"),
+        None,
+        &move_tok,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(restored_inner["deleted"], false);
+
+    // Load & webhook failure recovery check: sync 1200 tasks in batches + verify delta + dead webhook
+    let dead_port = free_addr();
+    let dead_wh = client.call(
+        "POST",
+        "/api/v1/webhooks",
+        Some(&json!({
+            "name": "dead",
+            "url": format!("http://{dead_port}/hook"),
+            "projectIds": [proj2],
+            "events": ["task.created"]
+        })),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    let mut last_versions = V::Null;
+    let mut sample_task = V::Null;
+    for batch_i in 0..12 {
+        let mut changes = Vec::with_capacity(100);
+        for j in 0..100 {
+            let body = json!({
+                "id": Uuid::new_v4(),
+                "project": proj2,
+                "title": format!("Load task {batch_i}-{j}"),
+                "priority": (j % 4) + 1
+            });
+            changes.push(json!({"mutation": Uuid::new_v4(), "body": body}));
+        }
+        let resp = client.call(
+            "POST",
+            "/api/v1/sync",
+            Some(&json!({"changes": changes})),
+            &alice,
+            200,
+            false,
+            None,
+        );
+        last_versions = resp["versions"].clone();
+        if batch_i == 11 {
+            sample_task = resp["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["project"] == proj2)
+                .unwrap()
+                .clone();
+        }
+    }
+    let delta_noop = client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes": [], "versions": last_versions})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(delta_noop["delta"], true);
+    assert!(delta_noop["tasks"].as_array().unwrap().is_empty());
+    let mut edited_one = sample_task.clone();
+    edited_one["title"] = json!("Load task edited");
+    let delta_one = client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes": [{"mutation": Uuid::new_v4(), "base": sample_task, "body": edited_one}], "versions": last_versions})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(delta_one["delta"], true);
+    assert_eq!(delta_one["tasks"].as_array().unwrap().len(), 1);
+    let mut wh_failed = false;
+    for _ in 0..30 {
+        let list_wh = client.call("GET", "/api/v1/webhooks", None, &alice, 200, false, None);
+        if list_wh["webhooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["id"] == dead_wh["id"] && w["lastError"].is_string())
+        {
+            wh_failed = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        wh_failed,
+        "webhook worker should record failure without crashing"
+    );
+    client.call(
+        "DELETE",
+        &format!("/api/v1/webhooks/{}", dead_wh["id"].as_str().unwrap()),
+        None,
+        &alice,
+        200,
+        false,
+        None,
+    );
+
     let trash_single = client.call(
         "POST",
         "/api/v1/tasks",
