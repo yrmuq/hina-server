@@ -1337,11 +1337,11 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                 return Err(invalid());
             }
         }
-        let mut project = api::id(&body["project"])?;
+        let project = api::id(&body["project"])?;
         if api::id(&body["id"])? != id {
             return Err(denied());
         }
-        // Normalize and validate optional parent link; subtasks always inherit parent's project.
+        // Normalize and validate optional parent link; allow cross-project subtasks when caller can read parent.
         let parent_uuid: Option<Uuid> = match body.get("parent") {
             None | Some(V::Null) => None,
             Some(V::String(s)) if s.trim().is_empty() => None,
@@ -1349,10 +1349,12 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         };
         if let Some(pid) = parent_uuid {
             let parent_proj = validate_parent_chain(&mut tx, id, pid).await?;
-            if !allowed(parent_proj) || !can_write_proj(parent_proj) {
+            if !allowed(parent_proj) {
                 return Err(denied());
             }
-            project = parent_proj;
+            if !allowed(project) || !can_write_proj(project) {
+                return Err(denied());
+            }
             body["project"] = json!(project);
             body["parent"] = json!(pid);
         } else if let Some(obj) = body.as_object_mut() {
