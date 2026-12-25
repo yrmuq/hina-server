@@ -1,7 +1,7 @@
 - `src/main.rs` mounts public (`17840`) and administrative (`17841`) Axum listeners, initializes `server_id`, HMAC/AES helpers, Argon2id + TOTP/recovery authentication, and SQLx/PostgreSQL startup migrations (`src/schema.sql`).
 - `src/errors.rs` maps all server failures to permanent `HINA-*` codes documented in `docs/errors.md`.
-- `src/tasks.rs` owns project CRUD, sharing, per-member notification preferences, synced user preferences, task validation, field-level sync merge, recurrence advancement, and `/api/v1/watch` long polling.
-- `src/repeats.rs` computes scheduled and after-completion recurrences, weekday/monthly rules, stop conditions, and missed-occurrence counters matching `docs/examples.json`.
+- `src/tasks.rs` owns project CRUD, sharing, per-member notification preferences, synced user preferences, task validation, field-level sync merge, full-fledged `parent`-linked subtasks (with cycle protection, cascading move/trash/restore, recurring cloning, and legacy inline migration), recurrence advancement, and `/api/v1/watch` long polling.
+- `src/repeats.rs` computes scheduled and after-completion recurrences, weekday/multi-day/multi-ordinal monthly/yearly rules, stop conditions, and missed-occurrence counters matching `docs/examples.json`.
 - `src/delta.rs` tracks transactional per-project clocks and computes delta snapshots. `src/details.rs` merges subtask trees and append-only comments.
 - `src/api.rs` serves granular integration token grants, OpenAPI 3.1, full REST API for n8n/bots, and 16 permission-gated MCP tools over Streamable HTTP. `src/bin/hina-mcp.rs` provides the stdio MCP bridge.
 - `src/media.rs` normalizes uploaded images, generates thumbnails, enforces quotas, and stores blobs via local disk or S3-compatible storage (`BlobStore`).

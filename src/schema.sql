@@ -123,11 +123,13 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS done boolean NOT NULL DEFAULT false;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS sort_order text NOT NULL DEFAULT 'n';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS tags text[] NOT NULL DEFAULT '{}';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS parent uuid REFERENCES tasks(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS by_project ON tasks(project);
 CREATE INDEX IF NOT EXISTS recent_tasks ON tasks(project,updated DESC);
 CREATE INDEX IF NOT EXISTS tasks_due_day ON tasks(project,due_day) WHERE deleted_at IS NULL AND NOT done;
 CREATE INDEX IF NOT EXISTS tasks_trash_cleanup ON tasks(deleted_at) WHERE deleted_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS tasks_tags_gin ON tasks USING GIN(tags);
+CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent) WHERE parent IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS receipts(
  actor uuid REFERENCES accounts,

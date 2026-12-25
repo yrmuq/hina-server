@@ -689,7 +689,10 @@ fn merge(old: &V, base: &V, edit: &V) -> Result<V> {
             continue;
         }
         if k == "subtasks" {
-            out[k] = details::children(old, base, edit)?;
+            if !v.is_null() && !v.is_array() {
+                return Err(invalid());
+            }
+            out[k] = v.clone();
             continue;
         }
         if !old.is_null() && old[k] != base[k] && old[k] != *v {
@@ -823,6 +826,161 @@ fn merge(old: &V, base: &V, edit: &V) -> Result<V> {
     Ok(out)
 }
 
+pub async fn migrate_inline_subtasks(pool: &PgPool) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let rows = query(
+        "SELECT id, project, body FROM tasks \
+         WHERE jsonb_typeof(body->'subtasks') = 'array' AND jsonb_array_length(body->'subtasks') > 0",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for row in rows {
+        let root_id: Uuid = row.get("id");
+        let project: Uuid = row.get("project");
+        let mut body: V = row.get("body");
+        let subs = body["subtasks"].as_array().cloned().unwrap_or_default();
+        materialize_inline_subtasks(&mut tx, root_id, project, &subs, None).await?;
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("subtasks");
+        }
+        query("UPDATE tasks SET body=$2 WHERE id=$1")
+            .bind(root_id)
+            .bind(&body)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn materialize_inline_subtasks(
+    tx: &mut security::Tx<'_>,
+    root_id: Uuid,
+    project: Uuid,
+    subs: &[V],
+    mut writes: Option<&mut delta::Writes>,
+) -> Result<()> {
+    let mut known_ids = std::collections::HashSet::new();
+    known_ids.insert(root_id);
+    for item in subs {
+        let cid = item
+            .get("id")
+            .and_then(|v| api::id(v).ok())
+            .unwrap_or_else(Uuid::new_v4);
+        if cid == root_id || !known_ids.insert(cid) {
+            continue;
+        }
+        let title = item["title"].as_str().unwrap_or("").trim();
+        if title.is_empty() || title.len() > 2000 {
+            continue;
+        }
+        let parent_id = item
+            .get("parent")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .filter(|p| known_ids.contains(p))
+            .unwrap_or(root_id);
+        let due_day: Option<String> = item["day"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+            .map(|d| d.to_string());
+        let done = item["done"] == true;
+        let sort_order = item["sortOrder"].as_str().unwrap_or("n").to_owned();
+        let mut child_body = json!({
+            "id": cid,
+            "project": project,
+            "parent": parent_id,
+            "title": title,
+            "done": done,
+            "sortOrder": sort_order,
+            "rev": 1
+        });
+        for k in [
+            "day",
+            "time",
+            "priority",
+            "description",
+            "url",
+            "fileUrl",
+            "tags",
+            "color",
+        ] {
+            if let Some(val) = item.get(k).filter(|v| !v.is_null()) {
+                child_body[k] = val.clone();
+            }
+        }
+        let tags = extract_tags(&child_body);
+        query(
+            "INSERT INTO tasks(id,project,parent,body,due_day,done,deleted_at,sort_order,tags) \
+             VALUES($1,$2,$3,$4,$5::date,$6,NULL,$7,$8) ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(cid)
+        .bind(project)
+        .bind(parent_id)
+        .bind(&child_body)
+        .bind(&due_day)
+        .bind(done)
+        .bind(&sort_order)
+        .bind(&tags)
+        .execute(&mut **tx)
+        .await?;
+        if let Some(w) = writes.as_deref_mut() {
+            w.record(project, cid);
+        }
+    }
+    Ok(())
+}
+
+async fn validate_parent_chain(
+    tx: &mut security::Tx<'_>,
+    task_id: Uuid,
+    parent_id: Uuid,
+) -> Result<Uuid> {
+    if parent_id == task_id {
+        return Err(invalid());
+    }
+    let mut cur = Some(parent_id);
+    let mut root_project: Option<Uuid> = None;
+    for _ in 0..64 {
+        let Some(cid) = cur else {
+            return root_project.ok_or_else(invalid);
+        };
+        if cid == task_id {
+            return Err(invalid());
+        }
+        let row = query("SELECT project, parent FROM tasks WHERE id=$1")
+            .bind(cid)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or_else(invalid)?;
+        if root_project.is_none() {
+            root_project = Some(row.get("project"));
+        }
+        cur = row.get("parent");
+    }
+    Err(invalid())
+}
+
+async fn fetch_descendants(tx: &mut security::Tx<'_>, root_id: Uuid) -> Result<Vec<(Uuid, Uuid)>> {
+    let rows = query(
+        "WITH RECURSIVE tree AS ( \
+           SELECT id, project, 1 AS depth FROM tasks WHERE parent = $1 \
+           UNION ALL \
+           SELECT t.id, t.project, tree.depth + 1 FROM tasks t \
+           JOIN tree ON t.parent = tree.id WHERE tree.depth < 64 \
+         ) SELECT id, project FROM tree",
+    )
+    .bind(root_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.get("id"), r.get("project")))
+        .collect())
+}
+
 pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
     let mut tx = app.pool.begin().await?;
     query("SELECT actor FROM members WHERE actor=$1 FOR SHARE")
@@ -923,6 +1081,7 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
             !matches!(
                 k.as_str(),
                 "id" | "project"
+                    | "parent"
                     | "title"
                     | "priority"
                     | "day"
@@ -975,10 +1134,36 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                 return Err(invalid());
             }
         }
-        let project = api::id(&body["project"])?;
-        if !allowed(project) || api::id(&body["id"])? != id {
+        let mut project = api::id(&body["project"])?;
+        if api::id(&body["id"])? != id {
             return Err(denied());
         }
+        // Normalize and validate optional parent link; subtasks always inherit parent's project.
+        let parent_uuid: Option<Uuid> = match body.get("parent") {
+            None | Some(V::Null) => None,
+            Some(V::String(s)) if s.trim().is_empty() => None,
+            Some(val) => Some(api::id(val)?),
+        };
+        if let Some(pid) = parent_uuid {
+            let parent_proj = validate_parent_chain(&mut tx, id, pid).await?;
+            if !allowed(parent_proj) {
+                return Err(denied());
+            }
+            project = parent_proj;
+            body["project"] = json!(project);
+            body["parent"] = json!(pid);
+        } else if let Some(obj) = body.as_object_mut() {
+            obj.remove("parent");
+        }
+        if !allowed(project) {
+            return Err(denied());
+        }
+        // Materialize any legacy inline subtasks into real child task rows.
+        let inline_subtasks = body
+            .as_object_mut()
+            .and_then(|o| o.remove("subtasks"))
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
         if let Some(images) = body["images"].as_array() {
             let uploads = images
                 .iter()
@@ -1045,30 +1230,88 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                     }
                     let prev_cnt = successor["completedCount"].as_u64().unwrap_or(0);
                     successor["completedCount"] = json!(prev_cnt + 1);
-                    if let Some(children) = successor.get_mut("subtasks").and_then(V::as_array_mut)
-                    {
-                        for item in children {
-                            item["done"] = json!(false)
-                        }
-                    }
                     successor["day"] = json!(next.to_string());
                     successor["id"] = json!(child);
                     successor["rev"] = json!(1);
                     body["successor"] = json!(child);
                     let s_tags = extract_tags(&successor);
                     let s_sort = successor["sortOrder"].as_str().unwrap_or("n").to_owned();
+                    let s_parent: Option<Uuid> = successor
+                        .get("parent")
+                        .and_then(V::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok());
                     query(
-                        "INSERT INTO tasks(id,project,body,due_day,done,deleted_at,sort_order,tags) \
-                         VALUES($1,$2,$3,$4::date,false,NULL,$5,$6)",
+                        "INSERT INTO tasks(id,project,parent,body,due_day,done,deleted_at,sort_order,tags) \
+                         VALUES($1,$2,$3,$4,$5::date,false,NULL,$6,$7)",
                     )
                     .bind(child)
                     .bind(project)
+                    .bind(s_parent)
                     .bind(&successor)
                     .bind(next.to_string())
                     .bind(&s_sort)
                     .bind(&s_tags)
                     .execute(&mut *tx)
                     .await?;
+                    // Clone non-deleted descendant subtasks onto the successor occurrence with done=false.
+                    let desc_rows = query(
+                        "WITH RECURSIVE tree AS ( \
+                           SELECT id, parent, body, sort_order, tags, 1 AS depth FROM tasks WHERE parent=$1 AND deleted_at IS NULL \
+                           UNION ALL \
+                           SELECT t.id, t.parent, t.body, t.sort_order, t.tags, tree.depth + 1 FROM tasks t \
+                           JOIN tree ON t.parent = tree.id WHERE t.deleted_at IS NULL AND tree.depth < 64 \
+                         ) SELECT id, parent, body, sort_order, tags FROM tree ORDER BY depth LIMIT 100",
+                    )
+                    .bind(id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    let mut id_map = std::collections::HashMap::new();
+                    id_map.insert(id, child);
+                    for dr in desc_rows {
+                        let old_cid: Uuid = dr.get("id");
+                        let old_pid: Uuid = dr.get("parent");
+                        let Some(&new_pid) = id_map.get(&old_pid) else {
+                            continue;
+                        };
+                        let new_cid = Uuid::new_v4();
+                        id_map.insert(old_cid, new_cid);
+                        let mut cbody: V = dr.get("body");
+                        for k in ["by", "byName", "completedAt", "successor", "deletedAt"] {
+                            if let Some(o) = cbody.as_object_mut() {
+                                o.remove(k);
+                            }
+                        }
+                        if let Some(o) = cbody.as_object_mut() {
+                            o.remove("comments");
+                            o.remove("icsUid");
+                        }
+                        cbody["id"] = json!(new_cid);
+                        cbody["project"] = json!(project);
+                        cbody["parent"] = json!(new_pid);
+                        cbody["done"] = json!(false);
+                        cbody["rev"] = json!(1);
+                        let c_due: Option<String> = cbody["day"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+                            .map(|d| d.to_string());
+                        let c_sort: String = dr.get("sort_order");
+                        let c_tags: Vec<String> = dr.get("tags");
+                        query(
+                            "INSERT INTO tasks(id,project,parent,body,due_day,done,deleted_at,sort_order,tags) \
+                             VALUES($1,$2,$3,$4,$5::date,false,NULL,$6,$7)",
+                        )
+                        .bind(new_cid)
+                        .bind(project)
+                        .bind(new_pid)
+                        .bind(&cbody)
+                        .bind(&c_due)
+                        .bind(&c_sort)
+                        .bind(&c_tags)
+                        .execute(&mut *tx)
+                        .await?;
+                        writes.record(project, new_cid);
+                    }
                 }
             }
         } else if body["done"] != true {
@@ -1091,13 +1334,32 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         let sort_order = body["sortOrder"].as_str().unwrap_or("n").to_owned();
         let tags = extract_tags(&body);
 
+        // If restoring a child whose parent is still trashed, detach it so it becomes visible.
+        let mut effective_parent = parent_uuid;
+        if old["deleted"] == true && body["deleted"] != true {
+            if let Some(pid) = effective_parent {
+                let p_deleted: Option<bool> =
+                    query_scalar("SELECT deleted_at IS NOT NULL FROM tasks WHERE id=$1")
+                        .bind(pid)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if p_deleted == Some(true) {
+                    effective_parent = None;
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("parent");
+                    }
+                }
+            }
+        }
+
         if rev == 0 {
             query(
-                "INSERT INTO tasks(id,project,body,due_day,done,deleted_at,sort_order,tags) \
-                 VALUES($1,$2,$3,$4::date,$5,CASE WHEN $6 THEN now() ELSE NULL END,$7,$8)",
+                "INSERT INTO tasks(id,project,parent,body,due_day,done,deleted_at,sort_order,tags) \
+                 VALUES($1,$2,$3,$4,$5::date,$6,CASE WHEN $7 THEN now() ELSE NULL END,$8,$9)",
             )
             .bind(id)
             .bind(project)
+            .bind(effective_parent)
             .bind(&body)
             .bind(&due_day)
             .bind(done_flag)
@@ -1108,11 +1370,12 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
             .await?;
         } else {
             query(
-                "UPDATE tasks SET project=$2,body=$3,rev=rev+1,updated=now(),\
-                 due_day=$4::date,done=$5,deleted_at=CASE WHEN $6 THEN COALESCE(deleted_at,now()) ELSE NULL END,sort_order=$7,tags=$8 WHERE id=$1",
+                "UPDATE tasks SET project=$2,parent=$3,body=$4,rev=rev+1,updated=now(),\
+                 due_day=$5::date,done=$6,deleted_at=CASE WHEN $7 THEN COALESCE(deleted_at,now()) ELSE NULL END,sort_order=$8,tags=$9 WHERE id=$1",
             )
             .bind(id)
             .bind(project)
+            .bind(effective_parent)
             .bind(&body)
             .bind(&due_day)
             .bind(done_flag)
@@ -1121,6 +1384,60 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
             .bind(&tags)
             .execute(&mut *tx)
             .await?;
+        }
+
+        if !inline_subtasks.is_empty() {
+            materialize_inline_subtasks(&mut tx, id, project, &inline_subtasks, Some(&mut writes))
+                .await?;
+        }
+
+        // Cascade project move, soft-delete, and restore to descendant subtasks.
+        if rev > 0 {
+            let moved_proj = !old.is_null() && old["project"] != body["project"];
+            let trashed_now = body["deleted"] == true && old["deleted"] != true;
+            let restored_now = old["deleted"] == true && body["deleted"] != true;
+            if moved_proj || trashed_now || restored_now {
+                let descs = fetch_descendants(&mut tx, id).await?;
+                if !descs.is_empty() {
+                    let desc_ids: Vec<Uuid> = descs.iter().map(|(did, _)| *did).collect();
+                    if moved_proj {
+                        query(
+                            "UPDATE tasks SET project=$2, body=jsonb_set(body,'{project}',to_jsonb($2::text)), \
+                             rev=rev+1, updated=now() WHERE id=ANY($1)",
+                        )
+                        .bind(&desc_ids)
+                        .bind(project)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    if trashed_now {
+                        let ts = chrono::Utc::now().to_rfc3339();
+                        query(
+                            "UPDATE tasks SET deleted_at=COALESCE(deleted_at,now()), \
+                             body=jsonb_set(jsonb_set(body,'{deleted}','true'::jsonb),'{deletedAt}',to_jsonb($2::text)), \
+                             rev=rev+1, updated=now() WHERE id=ANY($1) AND deleted_at IS NULL",
+                        )
+                        .bind(&desc_ids)
+                        .bind(&ts)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    if restored_now {
+                        query(
+                            "UPDATE tasks SET deleted_at=NULL, \
+                             body=jsonb_set(body,'{deleted}','false'::jsonb) - 'deletedAt', \
+                             rev=rev+1, updated=now() WHERE id=ANY($1) AND deleted_at IS NOT NULL",
+                        )
+                        .bind(&desc_ids)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    for (did, old_dp) in descs {
+                        writes.record(old_dp, did);
+                        writes.record(project, did);
+                    }
+                }
+            }
         }
         let mut current_root = project;
         for p in &projects {

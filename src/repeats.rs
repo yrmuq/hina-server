@@ -4,6 +4,15 @@ use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OrdinalWeekday {
+    /// -5..=-1 or 1..=5
+    pub nth: i8,
+    /// "MO".."SU"
+    pub weekday: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RecurrenceRule {
     /// "scheduled" (default) or "after_completion"
     #[serde(default = "default_mode")]
@@ -19,12 +28,21 @@ pub struct RecurrenceRule {
     /// Optional monthly mode: "day_of_month" (default) | "last_day" | "nth_weekday"
     #[serde(default)]
     pub monthly_mode: Option<String>,
-    /// 1..=4 or -1 (last) when monthly_mode == "nth_weekday"
+    /// 1..=5 or -5..=-1 when monthly_mode == "nth_weekday"
     #[serde(default)]
     pub nth: Option<i8>,
     /// "MO".."SU" when monthly_mode == "nth_weekday"
     #[serde(default)]
     pub weekday: Option<String>,
+    /// Optional multiple month days (1..=31 or -1 for last day) for monthly/yearly rules
+    #[serde(default)]
+    pub monthly_days: Vec<i8>,
+    /// Optional multiple ordinal weekdays for monthly/yearly rules
+    #[serde(default)]
+    pub monthly_weekdays: Vec<OrdinalWeekday>,
+    /// Optional months (1..=12) for yearly rules
+    #[serde(default)]
+    pub by_month: Vec<u8>,
     /// Optional inclusive end date YYYY-MM-DD
     #[serde(default)]
     pub end_date: Option<String>,
@@ -76,7 +94,7 @@ pub fn validate_rule(rule: &RecurrenceRule) -> bool {
         match m {
             "day_of_month" | "last_day" => {}
             "nth_weekday" => {
-                if !matches!(rule.nth, Some(1..=4 | -1)) {
+                if !matches!(rule.nth, Some(1..=5 | -5..=-1)) {
                     return false;
                 }
                 if rule.weekday.as_deref().and_then(parse_weekday).is_none() {
@@ -85,6 +103,25 @@ pub fn validate_rule(rule: &RecurrenceRule) -> bool {
             }
             _ => return false,
         }
+    }
+    if rule.monthly_days.len() > 32
+        || !rule
+            .monthly_days
+            .iter()
+            .all(|&d| d == -1 || (1..=31).contains(&d))
+    {
+        return false;
+    }
+    if rule.monthly_weekdays.len() > 35
+        || !rule
+            .monthly_weekdays
+            .iter()
+            .all(|ow| matches!(ow.nth, 1..=5 | -5..=-1) && parse_weekday(&ow.weekday).is_some())
+    {
+        return false;
+    }
+    if rule.by_month.len() > 12 || !rule.by_month.iter().all(|&m| (1..=12).contains(&m)) {
+        return false;
     }
     if let Some(end) = rule.end_date.as_deref() {
         if NaiveDate::parse_from_str(end, "%Y-%m-%d").is_err() {
@@ -122,6 +159,9 @@ pub fn extract_rule(task: &Value) -> Option<RecurrenceRule> {
             monthly_mode: None,
             nth: None,
             weekday: None,
+            monthly_days: vec![],
+            monthly_weekdays: vec![],
+            by_month: vec![],
             end_date: None,
             max_count: None,
             completed_count: task["completedCount"].as_u64().unwrap_or(0) as u32,
@@ -149,36 +189,97 @@ fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, nth: i8) -> Opt
         } else {
             None
         }
-    } else {
+    } else if nth < 0 {
         let last = NaiveDate::from_ymd_opt(year, month, total)?;
         let last_wd = last.weekday().num_days_from_monday() as i32;
         let target_wd = weekday.num_days_from_monday() as i32;
         let back = (last_wd - target_wd).rem_euclid(7) as u32;
-        NaiveDate::from_ymd_opt(year, month, total - back)
+        let shift = back + ((-nth - 1) as u32) * 7;
+        if shift < total {
+            NaiveDate::from_ymd_opt(year, month, total - shift)
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 
+fn dates_in_month(year: i32, month: u32, anchor: u32, rule: &RecurrenceRule) -> Vec<NaiveDate> {
+    let total = days_in_month(year, month);
+    let mut out = Vec::new();
+    if !rule.monthly_days.is_empty() || !rule.monthly_weekdays.is_empty() {
+        for &d in &rule.monthly_days {
+            if d == -1 {
+                if let Some(dt) = NaiveDate::from_ymd_opt(year, month, total) {
+                    out.push(dt);
+                }
+            } else if d > 0 && (d as u32) <= total {
+                if let Some(dt) = NaiveDate::from_ymd_opt(year, month, d as u32) {
+                    out.push(dt);
+                }
+            }
+        }
+        for ow in &rule.monthly_weekdays {
+            if let Some(wd) = parse_weekday(&ow.weekday) {
+                if let Some(dt) = nth_weekday_of_month(year, month, wd, ow.nth) {
+                    out.push(dt);
+                }
+            }
+        }
+    } else {
+        match rule.monthly_mode.as_deref() {
+            Some("last_day") => {
+                if let Some(dt) = NaiveDate::from_ymd_opt(year, month, total) {
+                    out.push(dt);
+                }
+            }
+            Some("nth_weekday") => {
+                if let (Some(wd), Some(n)) =
+                    (rule.weekday.as_deref().and_then(parse_weekday), rule.nth)
+                {
+                    if let Some(dt) = nth_weekday_of_month(year, month, wd, n) {
+                        out.push(dt);
+                    }
+                }
+            }
+            _ => {
+                if let Some(dt) = NaiveDate::from_ymd_opt(year, month, anchor.min(total)) {
+                    out.push(dt);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 fn add_month_rule(
-    base: NaiveDate,
+    current: NaiveDate,
     months: u32,
     anchor: u32,
     rule: &RecurrenceRule,
 ) -> Option<NaiveDate> {
-    let month = base.with_day(1)?.checked_add_months(Months::new(months))?;
-    match rule.monthly_mode.as_deref() {
-        Some("last_day") => {
-            let last = days_in_month(month.year(), month.month());
-            month.with_day(last)
-        }
-        Some("nth_weekday") => {
-            let wd = parse_weekday(rule.weekday.as_deref()?)?;
-            nth_weekday_of_month(month.year(), month.month(), wd, rule.nth?)
-        }
-        _ => {
-            let last = days_in_month(month.year(), month.month());
-            month.with_day(anchor.min(last))
+    if !rule.monthly_days.is_empty() || !rule.monthly_weekdays.is_empty() {
+        if let Some(next_same) = dates_in_month(current.year(), current.month(), anchor, rule)
+            .into_iter()
+            .find(|&d| d > current)
+        {
+            return Some(next_same);
         }
     }
+    let mut base = current.with_day(1)?;
+    for _ in 0..24 {
+        base = base.checked_add_months(Months::new(months))?;
+        if let Some(first) = dates_in_month(base.year(), base.month(), anchor, rule)
+            .into_iter()
+            .next()
+        {
+            return Some(first);
+        }
+    }
+    None
 }
 
 /// Step one scheduled occurrence forward strictly after `current`.
@@ -213,12 +314,47 @@ pub fn step_scheduled(current: NaiveDate, anchor: u32, rule: &RecurrenceRule) ->
         }
         "monthly" => add_month_rule(current, interval, anchor, rule),
         "yearly" => {
-            let months = interval.checked_mul(12)?;
-            let target = current
-                .with_day(1)?
-                .checked_add_months(Months::new(months))?;
-            let last = days_in_month(target.year(), target.month());
-            target.with_day(anchor.min(last))
+            if rule.by_month.is_empty()
+                && rule.monthly_days.is_empty()
+                && rule.monthly_weekdays.is_empty()
+                && rule.monthly_mode.is_none()
+            {
+                let months = interval.checked_mul(12)?;
+                let target = current
+                    .with_day(1)?
+                    .checked_add_months(Months::new(months))?;
+                let last = days_in_month(target.year(), target.month());
+                return target.with_day(anchor.min(last));
+            }
+            let mut months_list: Vec<u32> = if rule.by_month.is_empty() {
+                vec![current.month()]
+            } else {
+                rule.by_month.iter().map(|&m| m as u32).collect()
+            };
+            months_list.sort_unstable();
+            months_list.dedup();
+            // First look later in the current year.
+            for &m in &months_list {
+                if m < current.month() {
+                    continue;
+                }
+                if let Some(d) = dates_in_month(current.year(), m, anchor, rule)
+                    .into_iter()
+                    .find(|&dt| dt > current)
+                {
+                    return Some(d);
+                }
+            }
+            let mut year = current.year();
+            for _ in 0..8 {
+                year = year.checked_add(interval as i32)?;
+                for &m in &months_list {
+                    if let Some(d) = dates_in_month(year, m, anchor, rule).into_iter().next() {
+                        return Some(d);
+                    }
+                }
+            }
+            None
         }
         _ => None,
     }

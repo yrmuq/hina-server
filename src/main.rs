@@ -427,6 +427,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let pool = PgPool::connect(&env::var("DATABASE_URL")?).await?;
     let proxy = security::proxy_config(&pool).await?;
     raw_sql(include_str!("schema.sql")).execute(&pool).await?;
+    tasks::migrate_inline_subtasks(&pool)
+        .await
+        .map_err(|e| format!("{} {}", e.code, e.slug))?;
     let server_id = ensure_server_id(&pool).await?;
     let key = Aes256Gcm::new_from_slice(&hex::decode(env::var("HINA_KEY")?)?)
         .map_err(|_| "HINA_KEY must have 32 bytes")?;

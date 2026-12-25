@@ -372,6 +372,9 @@ fn normalize_external_task_body(body: &mut V, a: &Auth, key: Uuid) -> Result<()>
     if let Some(pid) = obj.remove("projectId") {
         obj.insert("project".into(), pid);
     }
+    if let Some(par) = obj.remove("parentId") {
+        obj.insert("parent".into(), par);
+    }
     if obj.get("project").is_none_or(V::is_null) {
         if let Some(first) = a.scopes.first() {
             obj.insert("project".into(), json!(first));
@@ -424,6 +427,20 @@ async fn add(app: &App, a: &Auth, mut body: V, key: Uuid) -> Reply {
         return Err(denied());
     }
     normalize_external_task_body(&mut body, a, key)?;
+    if body["project"].is_null() {
+        // Inherit parent's project automatically when creating a subtask without explicit project.
+        if let Some(par_str) = body["parent"].as_str().filter(|s| !s.is_empty()) {
+            if let Ok(par_id) = Uuid::parse_str(par_str) {
+                let pproj: Option<Uuid> = query_scalar("SELECT project FROM tasks WHERE id=$1")
+                    .bind(par_id)
+                    .fetch_optional(&app.pool)
+                    .await?;
+                if let Some(pp) = pproj {
+                    body["project"] = json!(pp);
+                }
+            }
+        }
+    }
     if body["project"].is_null() {
         // Fall back to user's bound inbox or date project when token has allProjects=true.
         let mut tx = app.pool.begin().await?;
@@ -478,6 +495,7 @@ async fn update(app: &App, a: &Auth, task: Uuid, patch: &V) -> Reply {
     let mut edit = base.clone();
     for k in [
         "project",
+        "parent",
         "title",
         "day",
         "time",
@@ -505,6 +523,9 @@ async fn update(app: &App, a: &Auth, task: Uuid, patch: &V) -> Reply {
     }
     if let Some(pid) = patch.get("projectId") {
         edit["project"] = pid.clone();
+    }
+    if let Some(par) = patch.get("parentId") {
+        edit["parent"] = par.clone();
     }
     if let Some(d) = patch.get("dueDate") {
         edit["day"] = d.clone();
@@ -708,6 +729,7 @@ pub async fn mcp(
                 tools.push(json!({"name":"update_project","description":"Update project name, icon, color, or settings","inputSchema":{"type":"object","properties":{"id":{"type":"string","format":"uuid"},"name":{"type":"string"},"icon":{"type":"string"},"color":{"type":"string"},"description":{"type":"string"},"showCompleted":{"type":"boolean"}},"required":["id"],"additionalProperties":false}}));
             }
             let task_fields = json!({
+                "parent":{"type":["string","null"],"format":"uuid"},"parentId":{"type":["string","null"],"format":"uuid"},
                 "title":{"type":"string"},"day":{"type":"string"},"dueDate":{"type":"string"},
                 "time":{"type":"string"},"priority":{"type":"integer","minimum":1,"maximum":4},
                 "description":{"type":"string"},"tags":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},
@@ -734,7 +756,7 @@ pub async fn mcp(
                 tools.push(json!({"name":"complete_task","description":"Mark a task completed (advances recurring tasks)","inputSchema":{"type":"object","properties":{"id":{"type":"string","format":"uuid"}},"required":["id"],"additionalProperties":false}}));
                 tools.push(json!({"name":"restore_task","description":"Restore a soft-deleted task from trash","inputSchema":{"type":"object","properties":{"id":{"type":"string","format":"uuid"}},"required":["id"],"additionalProperties":false}}));
                 tools.push(json!({"name":"move_task","description":"Move a task to another authorized project","inputSchema":{"type":"object","properties":{"id":{"type":"string","format":"uuid"},"project":{"type":"string","format":"uuid"}},"required":["id","project"],"additionalProperties":false}}));
-                tools.push(json!({"name":"create_subtask","description":"Append a subtask to an existing task","inputSchema":{"type":"object","properties":{"taskId":{"type":"string","format":"uuid"},"title":{"type":"string"},"parent":{"type":"string","format":"uuid"}},"required":["taskId","title"],"additionalProperties":false}}));
+                tools.push(json!({"name":"create_subtask","description":"Create a full-fledged child task under an existing task","inputSchema":{"type":"object","properties":{"taskId":{"type":"string","format":"uuid"},"parent":{"type":"string","format":"uuid"},"title":{"type":"string"},"day":{"type":"string"},"dueDate":{"type":"string"},"time":{"type":"string"},"priority":{"type":"integer","minimum":1,"maximum":4},"description":{"type":"string"},"tags":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},"url":{"type":"string"},"fileUrl":{"type":"string"},"color":{"type":"string"},"offset":{"type":"string"},"reminders":{"type":"array","items":{"type":"integer"}},"daily":{"type":"boolean"},"repeat":{"enum":["","daily","weekly","monthly","yearly"]},"recurrence":{"type":"object"},"sortOrder":{"type":"string"},"done":{"type":"boolean"}},"required":["taskId","title"],"additionalProperties":false}}));
                 tools.push(json!({"name":"add_attachment","description":"Attach an HTTPS image URL to a task (never reads server files)","inputSchema":{"type":"object","properties":{"taskId":{"type":"string","format":"uuid"},"url":{"type":"string"}},"required":["taskId","url"],"additionalProperties":false}}));
             }
             if a.can("tasks:delete") {
@@ -857,23 +879,40 @@ pub async fn mcp(
                         .0
                 }
                 "create_subtask" if a.can("tasks:update") => {
-                    let tid = id(&args["taskId"])?;
-                    let title = args["title"].as_str().ok_or_else(invalid)?.trim();
-                    if title.is_empty() || title.len() > 1024 {
+                    let root_tid = id(&args["taskId"])?;
+                    let parent_tid = if args["parent"].is_string() {
+                        id(&args["parent"])?
+                    } else {
+                        root_tid
+                    };
+                    let mut child_body = args.clone();
+                    if let Some(obj) = child_body.as_object_mut() {
+                        obj.remove("taskId");
+                        obj.insert("parent".into(), json!(parent_tid));
+                    }
+                    let title = child_body["title"].as_str().ok_or_else(invalid)?.trim();
+                    if title.is_empty() || title.len() > 2000 {
                         return Err(invalid());
                     }
                     let current = tasks::run(&app, &a, &json!({"changes": []})).await?.0;
-                    let base = current["tasks"]
+                    let parent_row = current["tasks"]
                         .as_array()
-                        .and_then(|ts| ts.iter().find(|t| t["id"] == tid.to_string()))
+                        .and_then(|ts| ts.iter().find(|t| t["id"] == parent_tid.to_string()))
                         .ok_or_else(not_found)?;
-                    let mut subs = base["subtasks"].as_array().cloned().unwrap_or_default();
-                    let mut entry = json!({"id": Uuid::new_v4(), "title": title, "done": false});
-                    if args["parent"].is_string() {
-                        entry["parent"] = json!(id(&args["parent"])?);
-                    }
-                    subs.push(entry);
-                    update(&app, &a, tid, &json!({"subtasks": subs})).await?.0
+                    child_body["project"] = parent_row["project"].clone();
+                    let key = Uuid::new_v4();
+                    normalize_external_task_body(&mut child_body, &a, key)?;
+                    let r = tasks::run(
+                        &app,
+                        &a,
+                        &json!({"changes": [{"mutation": key, "body": child_body}]}),
+                    )
+                    .await?;
+                    r.0["tasks"]
+                        .as_array()
+                        .and_then(|ts| ts.iter().find(|t| t["id"] == key.to_string()))
+                        .cloned()
+                        .ok_or_else(denied)?
                 }
                 "add_comment" if a.can("comments:write") || a.can("tasks:update") => {
                     let tid = id(&args["taskId"])?;

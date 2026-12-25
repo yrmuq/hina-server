@@ -19,6 +19,7 @@ fn items<'a>(task: &'a V, key: &str) -> Result<&'a [V]> {
     Ok(values)
 }
 
+#[allow(dead_code)]
 fn tree(list: &[V]) -> Result<()> {
     let mut seen = HashSet::new();
     for row in list {
@@ -56,6 +57,7 @@ fn tree(list: &[V]) -> Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn children(old: &V, base: &V, edit: &V) -> Result<V> {
     let was = items(base, "subtasks")?;
     let submitted = items(edit, "subtasks")?;

@@ -87,6 +87,67 @@
       "today": "2026-12-21",
       "missed": 1,
       "next": null
+    },
+    {
+      "name": "monthly_1st_and_15th",
+      "task": {
+        "day": "2026-12-01",
+        "daily": true,
+        "recurrence": {"mode": "scheduled", "freq": "monthly", "interval": 1, "monthlyDays": [1, 15]}
+      },
+      "today": "2026-12-16",
+      "missed": 2,
+      "next": "2027-01-01"
+    },
+    {
+      "name": "monthly_1st_and_3rd_friday",
+      "task": {
+        "day": "2026-12-04",
+        "daily": true,
+        "recurrence": {
+          "mode": "scheduled",
+          "freq": "monthly",
+          "interval": 1,
+          "monthlyWeekdays": [{"nth": 1, "weekday": "FR"}, {"nth": 3, "weekday": "FR"}]
+        }
+      },
+      "today": "2026-12-05",
+      "missed": 1,
+      "next": "2026-12-18"
+    },
+    {
+      "name": "yearly_last_monday_may",
+      "task": {
+        "day": "2026-05-25",
+        "daily": true,
+        "recurrence": {
+          "mode": "scheduled",
+          "freq": "yearly",
+          "interval": 1,
+          "byMonth": [5],
+          "monthlyWeekdays": [{"nth": -1, "weekday": "MO"}]
+        }
+      },
+      "today": "2026-05-25",
+      "missed": 0,
+      "next": "2027-05-31"
+    },
+    {
+      "name": "yearly_jan_and_jul_first",
+      "task": {
+        "day": "2026-01-01",
+        "daily": true,
+        "recurrence": {
+          "mode": "scheduled",
+          "freq": "yearly",
+          "interval": 1,
+          "byMonth": [1, 7],
+          "monthlyDays": [1]
+        }
+      },
+      "today": "2026-01-02",
+      "missed": 1,
+      "next": "2026-07-01"
     }
   ],
   "views": {

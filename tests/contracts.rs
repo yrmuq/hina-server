@@ -807,6 +807,66 @@ fn full_server_contracts() {
     );
     let monthly: V =
         serde_json::from_str(issued["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    // Verify legacy inline subtask materialized into a real child task row with parent link.
+    let after_mat = client.call("GET", "/api/v1/tasks", None, &api_tok, 200, false, None);
+    let mat_child = after_mat["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["parent"] == monthly["id"] && t["title"] == "Review")
+        .expect("legacy inline subtask should be materialized as real child task");
+    assert_eq!(mat_child["done"], true);
+
+    // Full-fledged child task via MCP create_subtask (with description, due date, priority, tags, reminders)
+    let full_sub_res = client.call(
+        "POST",
+        "/mcp",
+        Some(&json!({
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "create_subtask",
+                "arguments": {
+                    "taskId": monthly["id"],
+                    "title": "Deep audit",
+                    "description": "Full **Markdown** body",
+                    "day": "2027-01-25",
+                    "time": "16:45",
+                    "priority": 1,
+                    "tags": ["audit", "finance"],
+                    "reminders": [15, 60]
+                }
+            }
+        })),
+        &mcp_rw,
+        200,
+        false,
+        None,
+    );
+    let full_sub: V = serde_json::from_str(
+        full_sub_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(full_sub["parent"], monthly["id"]);
+    assert_eq!(full_sub["description"], "Full **Markdown** body");
+    assert_eq!(full_sub["priority"], 1);
+    assert_eq!(full_sub["time"], "16:45");
+    assert_eq!(full_sub["reminders"], json!([15, 60]));
+
+    // Reject parent cycle
+    client.call(
+        "PATCH",
+        &format!("/api/v1/tasks/{}", monthly["id"].as_str().unwrap()),
+        Some(&json!({"parent": full_sub["id"]})),
+        &api_tok,
+        400,
+        false,
+        None,
+    );
+
+    // Completing recurring parent advances series and clones real child tasks with done=false
     let closed = client.call(
         "POST",
         &format!("/api/v1/tasks/{}/complete", monthly["id"].as_str().unwrap()),
@@ -817,6 +877,100 @@ fn full_server_contracts() {
         None,
     );
     assert!(closed["successor"].is_string());
+    let after_complete = client.call("GET", "/api/v1/tasks", None, &api_tok, 200, false, None);
+    let succ_children: Vec<&V> = after_complete["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["parent"] == closed["successor"])
+        .collect();
+    assert_eq!(succ_children.len(), 2);
+    assert!(succ_children.iter().all(|c| c["done"] == false));
+
+    // Cascading soft-delete & restore on subtree
+    client.call(
+        "DELETE",
+        &format!("/api/v1/tasks/{}", monthly["id"].as_str().unwrap()),
+        None,
+        &api_tok,
+        200,
+        false,
+        None,
+    );
+    let sub_trashed = client.call(
+        "GET",
+        &format!("/api/v1/tasks/{}", full_sub["id"].as_str().unwrap()),
+        None,
+        &api_tok,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(sub_trashed["deleted"], true);
+    client.call(
+        "POST",
+        &format!("/api/v1/tasks/{}/restore", monthly["id"].as_str().unwrap()),
+        Some(&json!({})),
+        &api_tok,
+        200,
+        false,
+        None,
+    );
+    let sub_restored = client.call(
+        "GET",
+        &format!("/api/v1/tasks/{}", full_sub["id"].as_str().unwrap()),
+        None,
+        &api_tok,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(sub_restored["deleted"], false);
+
+    // Cascading project move across authorized projects
+    let proj2 = client.call(
+        "POST",
+        "/api/v1/projects",
+        Some(&json!({"name": "Archive"})),
+        &alice,
+        200,
+        false,
+        None,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let move_tok = client.call(
+        "POST",
+        "/api/v1/grants",
+        Some(&json!({"allProjects": true, "kind": "api", "write": true, "name": "mover"})),
+        &alice,
+        200,
+        false,
+        None,
+    )["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client.call(
+        "PATCH",
+        &format!("/api/v1/tasks/{}", monthly["id"].as_str().unwrap()),
+        Some(&json!({"project": proj2})),
+        &move_tok,
+        200,
+        false,
+        None,
+    );
+    let sub_moved = client.call(
+        "GET",
+        &format!("/api/v1/tasks/{}", full_sub["id"].as_str().unwrap()),
+        None,
+        &move_tok,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(sub_moved["project"], proj2);
 
     // Non-expiring API & MCP integration tokens
     client.call(
