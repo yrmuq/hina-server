@@ -87,6 +87,39 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
             security::audit(&mut tx, operator, "revoke_device", Some(family)).await?;
             tx.commit().await?;
         }
+        Some("reset_user_2fa") => {
+            let id = api::id(&v["id"])?;
+            let mut tx = app.pool.begin().await?;
+            query("SELECT id FROM accounts WHERE id=$1 AND NOT admin FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(denied)?;
+            query("DELETE FROM refresh_tokens WHERE actor=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            query("DELETE FROM device_proofs WHERE actor=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            query("DELETE FROM sessions WHERE actor=$1 AND kind!='admin'")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            query("DELETE FROM recovery_codes WHERE actor=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            query("UPDATE accounts SET last_step=0 WHERE id=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            let code = security::issue_single_recovery_code(&mut tx, id).await?;
+            security::audit(&mut tx, operator, "reset_user_2fa", Some(id)).await?;
+            tx.commit().await?;
+            return Ok(Json(json!({"recoveryCode": code})));
+        }
         Some("update_settings") => {
             let mut tx = app.pool.begin().await?;
             if let Some(days) = v["trashRetentionDays"].as_i64() {
@@ -116,6 +149,28 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
                     .execute(&mut *tx)
                     .await?;
             }
+            if let Some(arr) = v.get("webhookAllowedOrigins").and_then(V::as_array) {
+                let mut clean = Vec::new();
+                for item in arr {
+                    let s = item.as_str().unwrap_or("").trim().trim_end_matches('/');
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let u = url::Url::parse(s).map_err(|_| invalid())?;
+                    if !matches!(u.scheme(), "http" | "https")
+                        || u.host_str().is_none()
+                        || !u.username().is_empty()
+                        || u.password().is_some()
+                    {
+                        return Err(invalid());
+                    }
+                    clean.push(u.origin().ascii_serialization());
+                }
+                query("INSERT INTO server_settings(key,value,updated_at) VALUES('webhook_allowed_origins',$1,now()) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()")
+                    .bind(json!(clean))
+                    .execute(&mut *tx)
+                    .await?;
+            }
             security::audit(&mut tx, operator, "update_settings", None).await?;
             tx.commit().await?;
         }
@@ -130,6 +185,18 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
         _ => return Err(invalid()),
     }
 
+    let users_offset = v["usersOffset"].as_i64().unwrap_or(0).max(0);
+    let users_limit = v["usersLimit"].as_i64().unwrap_or(50).clamp(1, 200);
+    let log_offset = v["logOffset"].as_i64().unwrap_or(0).max(0);
+    let log_limit = v["logLimit"].as_i64().unwrap_or(50).clamp(1, 200);
+
+    let total_users: i64 = query_scalar("SELECT count(*) FROM accounts WHERE NOT admin")
+        .fetch_one(&app.pool)
+        .await?;
+    let total_log: i64 = query_scalar("SELECT count(*) FROM security_events")
+        .fetch_one(&app.pool)
+        .await?;
+
     let users: Vec<V> = query_scalar(
         "SELECT jsonb_build_object( \
            'id',a.id,'login',a.login,'disabled',a.disabled,'quotaBytes',a.quota_bytes, \
@@ -137,8 +204,10 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
            'projects',COALESCE((SELECT count(*) FROM projects WHERE owner_id=a.id AND deleted_at IS NULL),0), \
            'tasks',COALESCE((SELECT count(*) FROM tasks t JOIN projects p ON p.id=t.project WHERE p.owner_id=a.id AND t.deleted_at IS NULL),0), \
            'sessions',(SELECT count(*) FROM sessions WHERE actor=a.id AND (expires>now() OR (expires IS NULL AND kind IN ('api','mcp')))) \
-         ) FROM accounts a WHERE NOT a.admin ORDER BY a.login",
+         ) FROM accounts a WHERE NOT a.admin ORDER BY a.login LIMIT $1 OFFSET $2",
     )
+    .bind(users_limit)
+    .bind(users_offset)
     .fetch_all(&app.pool)
     .await?;
 
@@ -155,8 +224,10 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
 
     let log: Vec<V> = query_scalar(
         "SELECT jsonb_build_object('date',created,'actor',login,'action',action,'subject',subject) \
-         FROM security_events LEFT JOIN accounts ON actor=id ORDER BY seq DESC LIMIT 100",
+         FROM security_events LEFT JOIN accounts ON actor=id ORDER BY seq DESC LIMIT $1 OFFSET $2",
     )
+    .bind(log_limit)
+    .bind(log_offset)
     .fetch_all(&app.pool)
     .await?;
 
@@ -204,13 +275,20 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
             .and_then(|v: V| v.as_i64())
             .unwrap_or(2000);
 
+    let webhook_allowed_origins: V =
+        query_scalar("SELECT value FROM server_settings WHERE key='webhook_allowed_origins'")
+            .fetch_optional(&app.pool)
+            .await?
+            .unwrap_or_else(|| json!([]));
+
     Ok(Json(json!({
         "status": {
             "serverId": app.server_id,
             "version": env!("CARGO_PKG_VERSION"),
             "uptimeSeconds": app.started_at.elapsed().as_secs(),
             "storageBackend": app.blobs.backend_name(),
-            "totalUsers": users.len(),
+            "totalUsers": total_users,
+            "totalLog": total_log,
             "totalProjects": total_projects,
             "totalTasks": total_tasks,
             "trashedTasks": trashed_tasks,
@@ -227,7 +305,16 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
         "settings": {
             "trashRetentionDays": trash_days,
             "defaultQuotaMb": default_quota_bytes / (1024 * 1024),
-            "maxProjectsPerUser": max_projects_per_user
+            "maxProjectsPerUser": max_projects_per_user,
+            "webhookAllowedOrigins": webhook_allowed_origins
+        },
+        "pagination": {
+            "usersOffset": users_offset,
+            "usersLimit": users_limit,
+            "totalUsers": total_users,
+            "logOffset": log_offset,
+            "logLimit": log_limit,
+            "totalLog": total_log
         },
         "users": users,
         "devices": devices,

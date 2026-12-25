@@ -499,6 +499,7 @@ async fn update(app: &App, a: &Auth, task: Uuid, patch: &V) -> Reply {
         "title",
         "day",
         "time",
+        "zone",
         "description",
         "priority",
         "color",
@@ -581,6 +582,11 @@ pub async fn restore_task(State(app): State<App>, Path(task): Path<Uuid>, h: Hea
 pub async fn complete_task(State(app): State<App>, Path(task): Path<Uuid>, h: HeaderMap) -> Reply {
     let a = api_or_native(&app, &h).await?;
     update(&app, &a, task, &json!({"done": true})).await
+}
+
+pub async fn undo_task(State(app): State<App>, Path(task): Path<Uuid>, h: HeaderMap) -> Reply {
+    let a = api_or_native(&app, &h).await?;
+    tasks::undo_task(&app, &a, task).await
 }
 
 pub async fn add_comment(
@@ -672,13 +678,16 @@ pub async fn openapi() -> Json<V> {
             "/api/v1/sessions/{id}": {"delete": {"summary": "Revoke a specific device session"}},
             "/api/v1/sync": {"post": {"summary": "Delta or full synchronization batch"}},
             "/api/v1/watch": {"post": {"summary": "Long-poll change notification"}},
-            "/api/v1/projects": {"get": {"summary": "List accessible projects"}, "post": {"summary": "Create project or manage sharing"}},
+            "/api/v1/projects": {"get": {"summary": "List accessible projects (?archived=true|false)"}, "post": {"summary": "Create project or manage sharing"}},
             "/api/v1/projects/{id}": {"patch": {"summary": "Update project metadata"}, "delete": {"summary": "Soft-delete project into trash"}},
             "/api/v1/projects/{id}/member": {"patch": {"summary": "Update per-project member color and notification toggles"}},
             "/api/v1/tasks": {"get": {"summary": "List or filter tasks (?project=&tag=&q=&view=&limit=&offset=)"}, "post": {"summary": "Create task (supports Idempotency-Key)"}},
             "/api/v1/tasks/{id}": {"get": {"summary": "Get task by ID"}, "patch": {"summary": "Update task"}, "delete": {"summary": "Move task to trash"}},
             "/api/v1/tasks/{id}/complete": {"post": {"summary": "Mark task completed and advance recurrence"}},
+            "/api/v1/tasks/{id}/undo": {"post": {"summary": "Undo completion (reverts untouched recurring successor)"}},
             "/api/v1/tasks/{id}/restore": {"post": {"summary": "Restore task from trash"}},
+            "/api/v1/trash/purge": {"post": {"summary": "Permanently purge caller's trashed tasks and projects"}},
+            "/api/v1/trash/{id}": {"delete": {"summary": "Permanently delete a trashed task and its descendants"}},
             "/api/v1/tasks/{id}/comments": {"post": {"summary": "Append immutable comment to task"}},
             "/api/v1/tags": {"get": {"summary": "List all tags with active task counts"}},
             "/api/v1/preferences": {"get": {"summary": "Get synced user preferences"}, "patch": {"summary": "Update synced user preferences"}},
@@ -731,7 +740,7 @@ pub async fn mcp(
             let task_fields = json!({
                 "parent":{"type":["string","null"],"format":"uuid"},"parentId":{"type":["string","null"],"format":"uuid"},
                 "title":{"type":"string"},"day":{"type":"string"},"dueDate":{"type":"string"},
-                "time":{"type":"string"},"priority":{"type":"integer","minimum":1,"maximum":4},
+                "time":{"type":"string"},"zone":{"type":"string"},"priority":{"type":"integer","minimum":1,"maximum":4},
                 "description":{"type":"string"},"tags":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},
                 "url":{"type":"string"},"fileUrl":{"type":"string"},"color":{"type":"string"},
                 "offset":{"type":"string"},"reminders":{"type":"array","items":{"type":"integer"}},

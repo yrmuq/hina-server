@@ -292,6 +292,7 @@ fn full_server_contracts() {
     let info = client.call("GET", "/api/v1/info", None, "", 200, false, None);
     let server_id = info["serverId"].as_str().unwrap().to_owned();
     assert!(Uuid::parse_str(&server_id).is_ok());
+    assert_eq!(info["protocolVersion"], 2);
     let openapi = client.call("GET", "/api/v1/openapi.json", None, "", 200, false, None);
     assert_eq!(openapi["openapi"], "3.1.0");
 
@@ -887,6 +888,81 @@ fn full_server_contracts() {
     assert_eq!(succ_children.len(), 2);
     assert!(succ_children.iter().all(|c| c["done"] == false));
 
+    // Undo recurring completion removes untouched successor and cloned children, then re-complete
+    let undone = client.call(
+        "POST",
+        &format!("/api/v1/tasks/{}/undo", monthly["id"].as_str().unwrap()),
+        Some(&json!({})),
+        &api_tok,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(undone["done"], false);
+    assert!(undone.get("successor").is_none() || undone["successor"].is_null());
+    let after_undo = client.call("GET", "/api/v1/tasks", None, &api_tok, 200, false, None);
+    assert!(
+        after_undo["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["id"] != closed["successor"] && t["parent"] != closed["successor"])
+    );
+    let closed_again = client.call(
+        "POST",
+        &format!("/api/v1/tasks/{}/complete", monthly["id"].as_str().unwrap()),
+        Some(&json!({})),
+        &api_tok,
+        200,
+        false,
+        None,
+    );
+    assert!(closed_again["successor"].is_string());
+    // Editing the successor blocks undo with 409 conflict
+    client.call(
+        "PATCH",
+        &format!(
+            "/api/v1/tasks/{}",
+            closed_again["successor"].as_str().unwrap()
+        ),
+        Some(&json!({"title": "Modified successor"})),
+        &api_tok,
+        200,
+        false,
+        None,
+    );
+    client.call(
+        "POST",
+        &format!("/api/v1/tasks/{}/undo", monthly["id"].as_str().unwrap()),
+        Some(&json!({})),
+        &api_tok,
+        409,
+        false,
+        None,
+    );
+
+    // Zone field round-trip + API token preferences access
+    let zoned = client.call(
+        "PATCH",
+        &format!("/api/v1/tasks/{}", monthly["id"].as_str().unwrap()),
+        Some(&json!({"zone": "Europe/Moscow"})),
+        &api_tok,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(zoned["zone"], "Europe/Moscow");
+    let api_prefs = client.call(
+        "GET",
+        "/api/v1/preferences",
+        None,
+        &api_tok,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(api_prefs["defaultReminderTime"], "08:30");
+
     // Cascading soft-delete & restore on subtree
     client.call(
         "DELETE",
@@ -955,6 +1031,15 @@ fn full_server_contracts() {
     client.call(
         "PATCH",
         &format!("/api/v1/tasks/{}", monthly["id"].as_str().unwrap()),
+        Some(&json!({"images": [{"uploadId": img_id}]})),
+        &move_tok,
+        200,
+        false,
+        None,
+    );
+    client.call(
+        "PATCH",
+        &format!("/api/v1/tasks/{}", monthly["id"].as_str().unwrap()),
         Some(&json!({"project": proj2})),
         &move_tok,
         200,
@@ -971,6 +1056,130 @@ fn full_server_contracts() {
         None,
     );
     assert_eq!(sub_moved["project"], proj2);
+    assert_eq!(
+        client
+            .media("GET", &format!("images/{img_id}"), &alice, None)
+            .0,
+        200
+    );
+
+    // Archived projects filter & permanent trash purge endpoints
+    let arch_proj = client.call(
+        "POST",
+        "/api/v1/projects",
+        Some(&json!({"name": "OldStuff"})),
+        &alice,
+        200,
+        false,
+        None,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client.call(
+        "PATCH",
+        &format!("/api/v1/projects/{arch_proj}"),
+        Some(&json!({"archived": true})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    let only_arch = client.call(
+        "GET",
+        "/api/v1/projects?archived=true",
+        None,
+        &alice,
+        200,
+        false,
+        None,
+    );
+    assert!(
+        only_arch["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["archived"] == true)
+    );
+    assert!(
+        only_arch["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == arch_proj)
+    );
+    let trash_single = client.call(
+        "POST",
+        "/api/v1/tasks",
+        Some(&json!({"title": "PurgeOne", "project": proj2})),
+        &move_tok,
+        200,
+        false,
+        None,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let trash_bulk = client.call(
+        "POST",
+        "/api/v1/tasks",
+        Some(&json!({"title": "PurgeBulk", "project": proj2})),
+        &move_tok,
+        200,
+        false,
+        None,
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client.call(
+        "DELETE",
+        &format!("/api/v1/tasks/{trash_single}"),
+        None,
+        &move_tok,
+        200,
+        false,
+        None,
+    );
+    client.call(
+        "DELETE",
+        &format!("/api/v1/tasks/{trash_bulk}"),
+        None,
+        &move_tok,
+        200,
+        false,
+        None,
+    );
+    let purged_one = client.call(
+        "DELETE",
+        &format!("/api/v1/trash/{trash_single}"),
+        None,
+        &move_tok,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(purged_one["purged"], 1);
+    let purged_rest = client.call(
+        "POST",
+        "/api/v1/trash/purge",
+        None,
+        &move_tok,
+        200,
+        false,
+        None,
+    );
+    assert!(purged_rest["purged"].as_u64().unwrap() >= 1);
+    let api_prefs_patched = client.call(
+        "PATCH",
+        "/api/v1/preferences",
+        Some(&json!({"sortMode": "date"})),
+        &move_tok,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(api_prefs_patched["sortMode"], "date");
 
     // Non-expiring API & MCP integration tokens
     client.call(
@@ -1085,15 +1294,66 @@ fn full_server_contracts() {
     let updated = client.call(
         "POST",
         "/manage",
-        Some(
-            &json!({"action": "update_settings", "trashRetentionDays": 45, "defaultQuotaMb": 1024}),
-        ),
+        Some(&json!({
+            "action": "update_settings",
+            "trashRetentionDays": 45,
+            "defaultQuotaMb": 1024,
+            "webhookAllowedOrigins": ["http://192.168.1.50:5678/"]
+        })),
         &admin_tok,
         200,
         true,
         None,
     );
     assert_eq!(updated["settings"]["trashRetentionDays"], 45);
+    assert_eq!(
+        updated["settings"]["webhookAllowedOrigins"],
+        json!(["http://192.168.1.50:5678"])
+    );
+    assert_eq!(updated["pagination"]["usersLimit"], 50);
+    assert!(updated["pagination"]["totalLog"].as_i64().unwrap() > 0);
+    let paged = client.call(
+        "POST",
+        "/manage",
+        Some(&json!({"action": "list", "usersOffset": 0, "usersLimit": 1, "logOffset": 0, "logLimit": 2})),
+        &admin_tok,
+        200,
+        true,
+        None,
+    );
+    assert_eq!(paged["users"].as_array().unwrap().len(), 1);
+    assert_eq!(paged["log"].as_array().unwrap().len(), 2);
+    // Reset user 2FA issues a single-use recovery code that logs in once and revokes old sessions
+    let bob_id = bob_sess["id"].as_str().unwrap();
+    let reset_2fa = client.call(
+        "POST",
+        "/manage",
+        Some(&json!({"action": "reset_user_2fa", "id": bob_id})),
+        &admin_tok,
+        200,
+        true,
+        None,
+    );
+    let reset_rc = reset_2fa["recoveryCode"].as_str().unwrap();
+    client.call("GET", "/api/v1/projects", None, &bob, 401, false, None);
+    client.call(
+        "POST",
+        "/api/v1/login",
+        Some(&json!({"login": "bob", "password": bob_pw, "recoveryCode": reset_rc, "device": "ResetPhone"})),
+        "",
+        200,
+        false,
+        None,
+    );
+    client.call(
+        "POST",
+        "/api/v1/login",
+        Some(&json!({"login": "bob", "password": bob_pw, "recoveryCode": reset_rc})),
+        "",
+        401,
+        false,
+        None,
+    );
     client.call(
         "POST",
         "/manage",

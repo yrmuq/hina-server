@@ -44,10 +44,44 @@ pub fn is_private_ip(ip: IpAddr) -> bool {
     }
 }
 
-pub fn validate_webhook_url(raw: &str) -> Result<url::Url> {
+async fn load_allowed_origins(pool: &PgPool) -> Vec<String> {
+    query_scalar::<_, V>("SELECT value FROM server_settings WHERE key='webhook_allowed_origins'")
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+            arr.into_iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn origin_matches(parsed: &url::Url, allowed: &[String]) -> bool {
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let port = parsed.port_or_known_default();
+    allowed.iter().any(|raw| {
+        url::Url::parse(raw.trim()).ok().is_some_and(|a| {
+            a.scheme() == parsed.scheme()
+                && a.host_str().is_some_and(|ah| ah.eq_ignore_ascii_case(host))
+                && a.port_or_known_default() == port
+        })
+    })
+}
+
+pub fn validate_webhook_url_with_allowlist(
+    raw: &str,
+    allowed_origins: &[String],
+) -> Result<url::Url> {
     let allow_local = env::var("HINA_ALLOW_LOOPBACK_WEBHOOKS").as_deref() == Ok("yes");
     let parsed = url::Url::parse(raw).map_err(|_| ssrf_blocked())?;
-    let scheme_ok = parsed.scheme() == "https" || (allow_local && parsed.scheme() == "http");
+    let explicit_ok = origin_matches(&parsed, allowed_origins);
+    let scheme_ok =
+        parsed.scheme() == "https" || ((allow_local || explicit_ok) && parsed.scheme() == "http");
     if !scheme_ok
         || !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -56,7 +90,7 @@ pub fn validate_webhook_url(raw: &str) -> Result<url::Url> {
         return Err(ssrf_blocked());
     }
     let host = parsed.host_str().ok_or_else(ssrf_blocked)?;
-    if !allow_local {
+    if !allow_local && !explicit_ok {
         if host.eq_ignore_ascii_case("localhost")
             || host.ends_with(".local")
             || host.ends_with(".internal")
@@ -72,9 +106,9 @@ pub fn validate_webhook_url(raw: &str) -> Result<url::Url> {
     Ok(parsed)
 }
 
-fn check_resolved_target(url: &url::Url) -> Result<()> {
+fn check_resolved_target_with_allowlist(url: &url::Url, allowed_origins: &[String]) -> Result<()> {
     let allow_local = env::var("HINA_ALLOW_LOOPBACK_WEBHOOKS").as_deref() == Ok("yes");
-    if allow_local {
+    if allow_local || origin_matches(url, allowed_origins) {
         return Ok(());
     }
     let host = url.host_str().ok_or_else(ssrf_blocked)?;
@@ -131,7 +165,8 @@ pub async fn create(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
         return Err(invalid());
     }
     let url_str = v["url"].as_str().ok_or_else(invalid)?.trim();
-    validate_webhook_url(url_str)?;
+    let allowed_origins = load_allowed_origins(&app.pool).await;
+    validate_webhook_url_with_allowlist(url_str, &allowed_origins)?;
     let events: Vec<String> = match v["events"].as_array() {
         Some(arr) if !arr.is_empty() => {
             let mut out = Vec::new();
@@ -324,10 +359,13 @@ async fn dispatch_once(app: &App) -> Result<usize> {
         let delivery_hdr = delivery_id.to_string();
         let event_hdr = event_name.clone();
         let url_clone = url_str.clone();
+        let allowed_origins = load_allowed_origins(&app.pool).await;
 
         let outcome = tokio::task::spawn_blocking(move || -> std::result::Result<u16, String> {
-            let parsed = validate_webhook_url(&url_clone).map_err(|_| "blocked_url".to_owned())?;
-            check_resolved_target(&parsed).map_err(|_| "ssrf_blocked".to_owned())?;
+            let parsed = validate_webhook_url_with_allowlist(&url_clone, &allowed_origins)
+                .map_err(|_| "blocked_url".to_owned())?;
+            check_resolved_target_with_allowlist(&parsed, &allowed_origins)
+                .map_err(|_| "ssrf_blocked".to_owned())?;
             let agent: ureq::Agent = ureq::Agent::config_builder()
                 .max_redirects(0)
                 .timeout_global(Some(Duration::from_secs(10)))

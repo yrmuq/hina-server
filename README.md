@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/logo.webp" alt="Hina" width="128">
+
 # Hina Server
 
 </div>

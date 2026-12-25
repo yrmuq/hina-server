@@ -103,7 +103,10 @@ pub async fn fetch_preferences(tx: &mut security::Tx<'_>, uid: Uuid) -> Result<V
 }
 
 pub async fn get_preferences(State(app): State<App>, h: HeaderMap) -> Reply {
-    let a = auth(&app, &h, "native").await?;
+    let a = project_actor(&app, &h).await?;
+    if !a.can("projects:read") && !a.can("tasks:read") {
+        return Err(denied());
+    }
     let mut tx = app.pool.begin().await?;
     let prefs = fetch_preferences(&mut tx, a.uid).await?;
     tx.commit().await?;
@@ -111,7 +114,10 @@ pub async fn get_preferences(State(app): State<App>, h: HeaderMap) -> Reply {
 }
 
 pub async fn patch_preferences(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> Reply {
-    let a = auth(&app, &h, "native").await?;
+    let a = project_actor(&app, &h).await?;
+    if !a.can("projects:write") {
+        return Err(denied());
+    }
     let mut tx = app.pool.begin().await?;
     let current = fetch_preferences(&mut tx, a.uid).await?;
 
@@ -216,14 +222,26 @@ async fn project_actor(app: &App, h: &HeaderMap) -> Result<Auth> {
     }
 }
 
-pub async fn list_projects_api(State(app): State<App>, h: HeaderMap) -> Reply {
+#[derive(Deserialize, Default)]
+pub struct ProjectQuery {
+    pub archived: Option<bool>,
+}
+
+pub async fn list_projects_api(
+    State(app): State<App>,
+    axum::extract::Query(q): axum::extract::Query<ProjectQuery>,
+    h: HeaderMap,
+) -> Reply {
     let a = project_actor(&app, &h).await?;
     if !a.can("projects:read") {
         return Err(denied());
     }
     let mut tx = app.pool.begin().await?;
-    let projects = fetch_projects(&mut tx, &a).await?;
+    let mut projects = fetch_projects(&mut tx, &a).await?;
     tx.commit().await?;
+    if let Some(want_archived) = q.archived {
+        projects.retain(|p| p["archived"].as_bool().unwrap_or(false) == want_archived);
+    }
     Ok(Json(json!({"projects": projects})))
 }
 
@@ -584,7 +602,10 @@ pub async fn update_member_settings(
     h: HeaderMap,
     Json(v): Json<V>,
 ) -> Reply {
-    let a = auth(&app, &h, "native").await?;
+    let a = project_actor(&app, &h).await?;
+    if !a.can("projects:write") {
+        return Err(denied());
+    }
     let mut tx = app.pool.begin().await?;
     let target_actor = if let Some(uid_val) = v.get("actor") {
         let target = api::id(uid_val)?;
@@ -1086,6 +1107,7 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                     | "priority"
                     | "day"
                     | "time"
+                    | "zone"
                     | "description"
                     | "fileUrl"
                     | "url"
@@ -1115,6 +1137,19 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
             )
         }) {
             return Err(invalid());
+        }
+        if let Some(zone) = body
+            .get("zone")
+            .and_then(V::as_str)
+            .filter(|z| !z.is_empty())
+        {
+            if zone.len() > 64
+                || !zone
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'+' | b'-'))
+            {
+                return Err(invalid());
+            }
         }
         if let Some(offset) = body["offset"].as_str().filter(|s| !s.is_empty()) {
             if !matches!(offset.parse::<u32>(), Ok(0..=5_256_000)) {
@@ -1164,25 +1199,8 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
             .and_then(|o| o.remove("subtasks"))
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
-        if let Some(images) = body["images"].as_array() {
-            let uploads = images
-                .iter()
-                .filter(|img| img.get("uploadId").is_some())
-                .map(|img| api::id(&img["uploadId"]))
-                .collect::<Result<std::collections::HashSet<_>>>()?;
-            if !uploads.is_empty() {
-                let count: i64 =
-                    query_scalar("SELECT count(*) FROM images WHERE id=ANY($1) AND project=$2")
-                        .bind(uploads.iter().copied().collect::<Vec<_>>())
-                        .bind(project)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                if count != uploads.len() as i64 {
-                    return Err(denied());
-                }
-            }
-        }
-        if !old.is_null() && old["project"] != body["project"] {
+        let moving_across = !old.is_null() && old["project"] != body["project"];
+        if moving_across {
             let same_root = projects
                 .iter()
                 .find(|p| p["id"] == old["project"])
@@ -1194,6 +1212,35 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                 .all(|p| p["owner"] == a.uid.to_string());
             if !owners && !same_root {
                 return Err(denied());
+            }
+        }
+        if let Some(images) = body["images"].as_array() {
+            let uploads = images
+                .iter()
+                .filter(|img| img.get("uploadId").is_some())
+                .map(|img| api::id(&img["uploadId"]))
+                .collect::<Result<std::collections::HashSet<_>>>()?;
+            if !uploads.is_empty() {
+                let ids_vec: Vec<Uuid> = uploads.iter().copied().collect();
+                if moving_across {
+                    let old_proj = api::id(&old["project"])?;
+                    // Relocate authorized uploaded blobs with the task across projects.
+                    query("UPDATE images SET project=$2 WHERE id=ANY($1) AND project=$3")
+                        .bind(&ids_vec)
+                        .bind(project)
+                        .bind(old_proj)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                let count: i64 =
+                    query_scalar("SELECT count(*) FROM images WHERE id=ANY($1) AND project=$2")
+                        .bind(&ids_vec)
+                        .bind(project)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                if count != uploads.len() as i64 {
+                    return Err(denied());
+                }
             }
         }
         if !old.is_null() && old == body {
@@ -1409,6 +1456,30 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                         .bind(project)
                         .execute(&mut *tx)
                         .await?;
+                        // Move any uploaded images attached to cascaded descendant tasks.
+                        for (did, old_dp) in &descs {
+                            if let Ok(Some(dbody)) =
+                                query_scalar::<_, V>("SELECT body FROM tasks WHERE id=$1")
+                                    .bind(did)
+                                    .fetch_optional(&mut *tx)
+                                    .await
+                            {
+                                if let Some(imgs) = dbody["images"].as_array() {
+                                    let uids: Vec<Uuid> = imgs
+                                        .iter()
+                                        .filter_map(|i| api::id(&i["uploadId"]).ok())
+                                        .collect();
+                                    if !uids.is_empty() {
+                                        query("UPDATE images SET project=$2 WHERE id=ANY($1) AND project=$3")
+                                            .bind(&uids)
+                                            .bind(project)
+                                            .bind(old_dp)
+                                            .execute(&mut *tx)
+                                            .await?;
+                                    }
+                                }
+                            }
+                        }
                     }
                     if trashed_now {
                         let ts = chrono::Utc::now().to_rfc3339();
@@ -1519,6 +1590,7 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
     }
     Ok(Json(json!({
         "serverId": app.server_id,
+        "protocolVersion": 2,
         "projects": projects,
         "tasks": tasks,
         "events": events,
@@ -1528,6 +1600,193 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         "delta": delta,
         "removed": removed
     })))
+}
+
+/// Revert a completed recurring task when its generated successor is still untouched.
+pub async fn undo_task(app: &App, a: &Auth, task_id: Uuid) -> Reply {
+    if !a.can("tasks:update") {
+        return Err(denied());
+    }
+    let mut tx = app.pool.begin().await?;
+    let projects = fetch_projects(&mut tx, a).await?;
+    let allowed = |id: Uuid| projects.iter().any(|p| p["id"] == id.to_string());
+    let row = query("SELECT project, body, rev FROM tasks WHERE id=$1 FOR UPDATE")
+        .bind(task_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(not_found)?;
+    let proj: Uuid = row.get("project");
+    if !allowed(proj) {
+        return Err(denied());
+    }
+    let mut body: V = row.get("body");
+    let mut writes = delta::Writes::default();
+    if let Some(succ_str) = body["successor"].as_str() {
+        let succ_id = Uuid::parse_str(succ_str).map_err(|_| invalid())?;
+        if let Some(srow) = query("SELECT rev, done, (deleted_at IS NOT NULL) AS is_deleted FROM tasks WHERE id=$1 FOR UPDATE")
+            .bind(succ_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            let srev: i64 = srow.get("rev");
+            let sdone: bool = srow.get("done");
+            let sdel: bool = srow.get("is_deleted");
+            if srev > 1 || sdone || sdel {
+                return Err(conflict("successor_modified"));
+            }
+            let sdescs = fetch_descendants(&mut tx, succ_id).await?;
+            let sdesc_ids: Vec<Uuid> = sdescs.iter().map(|(d, _)| *d).collect();
+            if !sdesc_ids.is_empty() {
+                let touched_any: bool = query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=ANY($1) AND (rev>1 OR done OR deleted_at IS NOT NULL))",
+                )
+                .bind(&sdesc_ids)
+                .fetch_one(&mut *tx)
+                .await?;
+                if touched_any {
+                    return Err(conflict("successor_modified"));
+                }
+                query("DELETE FROM tasks WHERE id=ANY($1)")
+                    .bind(&sdesc_ids)
+                    .execute(&mut *tx)
+                    .await?;
+                for (did, dproj) in sdescs {
+                    writes.record(dproj, did);
+                }
+            }
+            query("DELETE FROM tasks WHERE id=$1")
+                .bind(succ_id)
+                .execute(&mut *tx)
+                .await?;
+            writes.record(proj, succ_id);
+        }
+        if let Some(o) = body.as_object_mut() {
+            o.remove("successor");
+        }
+    } else if body["done"] != true {
+        return Err(conflict("not_completed"));
+    }
+    body["done"] = json!(false);
+    for k in ["by", "byName", "completedAt"] {
+        if let Some(o) = body.as_object_mut() {
+            o.remove(k);
+        }
+    }
+    let rev: i64 = row.get("rev");
+    body["rev"] = json!(rev + 1);
+    query("UPDATE tasks SET body=$2, done=false, rev=rev+1, updated=now() WHERE id=$1")
+        .bind(task_id)
+        .bind(&body)
+        .execute(&mut *tx)
+        .await?;
+    writes.record(proj, task_id);
+    writes.commit(&mut tx).await?;
+    tx.commit().await?;
+    let root_opt = projects
+        .iter()
+        .find(|p| p["id"] == proj.to_string())
+        .and_then(|p| api::id(&p["root"]).ok());
+    if let Some(r) = root_opt {
+        let _ = app.updates.send(r);
+    }
+    Ok(Json(body))
+}
+
+/// Permanently delete a single already-trashed task (and its trashed descendants).
+pub async fn purge_trash_item(
+    State(app): State<App>,
+    axum::extract::Path(task_id): axum::extract::Path<Uuid>,
+    h: HeaderMap,
+) -> Reply {
+    let a = project_actor(&app, &h).await?;
+    if !a.can("tasks:delete") {
+        return Err(denied());
+    }
+    let mut tx = app.pool.begin().await?;
+    let projects = fetch_projects(&mut tx, &a).await?;
+    let row = query(
+        "SELECT project, (deleted_at IS NOT NULL) AS is_deleted FROM tasks WHERE id=$1 FOR UPDATE",
+    )
+    .bind(task_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(not_found)?;
+    let proj: Uuid = row.get("project");
+    let is_del: bool = row.get("is_deleted");
+    if !is_del || !projects.iter().any(|p| p["id"] == proj.to_string()) {
+        return Err(denied());
+    }
+    let descs = fetch_descendants(&mut tx, task_id).await?;
+    let mut ids: Vec<Uuid> = descs.iter().map(|(d, _)| *d).collect();
+    ids.push(task_id);
+    let deleted_rows = query(
+        "DELETE FROM tasks WHERE id=ANY($1) AND deleted_at IS NOT NULL RETURNING project, id",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    let removed = deleted_rows.len() as u64;
+    let mut writes = delta::Writes::default();
+    for r in deleted_rows {
+        writes.record(r.get("project"), r.get("id"));
+    }
+    writes.commit(&mut tx).await?;
+    tx.commit().await?;
+    if let Some(root) = projects
+        .iter()
+        .find(|p| p["id"] == proj.to_string())
+        .and_then(|p| api::id(&p["root"]).ok())
+    {
+        let _ = app.updates.send(root);
+    }
+    Ok(Json(json!({"purged": removed})))
+}
+
+/// Permanently purge all trashed tasks belonging to projects owned by the caller.
+pub async fn purge_all_trash(State(app): State<App>, h: HeaderMap) -> Reply {
+    let a = project_actor(&app, &h).await?;
+    if !a.can("tasks:delete") {
+        return Err(denied());
+    }
+    let mut tx = app.pool.begin().await?;
+    let owned_projects: Vec<(Uuid, Uuid)> =
+        query("SELECT id, root FROM projects WHERE owner_id=$1")
+            .bind(a.uid)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .map(|r| (r.get("id"), r.get("root")))
+            .collect();
+    if owned_projects.is_empty() {
+        return Ok(Json(json!({"purged": 0})));
+    }
+    let proj_ids: Vec<Uuid> = owned_projects.iter().map(|(id, _)| *id).collect();
+    let deleted_rows = query(
+        "DELETE FROM tasks WHERE project=ANY($1) AND deleted_at IS NOT NULL RETURNING project, id",
+    )
+    .bind(&proj_ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    let purged_tasks = deleted_rows.len() as u64;
+    let mut writes = delta::Writes::default();
+    for r in deleted_rows {
+        writes.record(r.get("project"), r.get("id"));
+    }
+    writes.commit(&mut tx).await?;
+    let purged_projects = query(
+        "DELETE FROM projects p WHERE p.owner_id=$1 AND p.deleted_at IS NOT NULL \
+         AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.project=p.id) \
+         AND NOT EXISTS(SELECT 1 FROM projects c WHERE c.parent=p.id)",
+    )
+    .bind(a.uid)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    for (_, root) in owned_projects {
+        let _ = app.updates.send(root);
+    }
+    Ok(Json(json!({"purged": purged_tasks + purged_projects})))
 }
 
 // A wake-up carries no task data. The subsequent pull rechecks authorization.

@@ -11,4 +11,5 @@
 - Revoke a device family when a rotated refresh credential is reused. Keep event metadata separate from task content and credentials.
 - Allow non-expiring sessions (`expires IS NULL`) exclusively for integration tokens (`api`/`mcp`) when explicitly requested; native and admin sessions always expire.
 - Store subtasks as full-fledged rows in `tasks` linked via `parent` (inheriting parent's project with cycle checks and cascading move/trash/restore). Legacy inline `subtasks` arrays auto-migrate on startup and on incoming writes.
+- Apply `webhook_allowed_origins` (exact scheme/host/port match set by admin) strictly to outgoing webhooks; never relax SSRF checks for user images or MCP attachment URLs.
 - A wake notification is a hint. Recheck project membership when fetching data and periodically refresh even if no hint was received.

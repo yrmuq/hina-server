@@ -225,28 +225,32 @@ pub async fn audit(
     Ok(())
 }
 
+pub async fn issue_single_recovery_code(tx: &mut Tx<'_>, uid: Uuid) -> Result<String> {
+    let alphabet = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let raw: [u8; 8] = rand::random();
+    let s: String = raw
+        .iter()
+        .map(|b| alphabet[(*b as usize) % alphabet.len()] as char)
+        .collect();
+    let code = format!("{}-{}", &s[..4], &s[4..]);
+    let code_digest = digest(&format!("rc:{uid}:{code}"));
+    query("INSERT INTO recovery_codes(id,actor,digest) VALUES($1,$2,$3)")
+        .bind(Uuid::new_v4())
+        .bind(uid)
+        .bind(code_digest)
+        .execute(&mut **tx)
+        .await?;
+    Ok(code)
+}
+
 pub async fn generate_recovery_codes(tx: &mut Tx<'_>, uid: Uuid) -> Result<Vec<String>> {
     query("DELETE FROM recovery_codes WHERE actor=$1")
         .bind(uid)
         .execute(&mut **tx)
         .await?;
     let mut plain = Vec::with_capacity(8);
-    let alphabet = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     for _ in 0..8 {
-        let raw: [u8; 8] = rand::random();
-        let s: String = raw
-            .iter()
-            .map(|b| alphabet[(*b as usize) % alphabet.len()] as char)
-            .collect();
-        let code = format!("{}-{}", &s[..4], &s[4..]);
-        let code_digest = digest(&format!("rc:{uid}:{code}"));
-        query("INSERT INTO recovery_codes(id,actor,digest) VALUES($1,$2,$3)")
-            .bind(Uuid::new_v4())
-            .bind(uid)
-            .bind(code_digest)
-            .execute(&mut **tx)
-            .await?;
-        plain.push(code);
+        plain.push(issue_single_recovery_code(tx, uid).await?);
     }
     Ok(plain)
 }

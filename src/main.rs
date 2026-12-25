@@ -371,6 +371,7 @@ async fn info(State(app): State<App>) -> Reply {
     Ok(Json(json!({
         "serverId": app.server_id,
         "version": env!("CARGO_PKG_VERSION"),
+        "protocolVersion": 2,
         "storageBackend": app.blobs.backend_name()
     })))
 }
@@ -563,8 +564,11 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 .delete(api::delete_task),
         )
         .route("/api/v1/tasks/{id}/complete", post(api::complete_task))
+        .route("/api/v1/tasks/{id}/undo", post(api::undo_task))
         .route("/api/v1/tasks/{id}/restore", post(api::restore_task))
         .route("/api/v1/tasks/{id}/comments", post(api::add_comment))
+        .route("/api/v1/trash/purge", post(tasks::purge_all_trash))
+        .route("/api/v1/trash/{id}", delete(tasks::purge_trash_item))
         .route("/api/v1/tags", get(api::list_tags))
         .route(
             "/api/v1/webhooks",

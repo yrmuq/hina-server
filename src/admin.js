@@ -45,7 +45,12 @@ const I18N = {
     purged_msg: "Expired trash items purged:",
     saved_msg: "Settings saved",
     confirm_op: "Confirm action?",
-    never_expires: "no expiration"
+    never_expires: "no expiration",
+    reset_2fa: "Reset 2FA",
+    copy_recovery: "One-time recovery code (auto-clears in 60s):",
+    webhook_allow: "Allowed LAN webhook origins (comma-separated)",
+    prev_page: "Prev",
+    next_page: "Next"
   },
   ru: {
     subtitle: "Администрирование",
@@ -93,7 +98,12 @@ const I18N = {
     purged_msg: "Удалено просроченных записей из корзины:",
     saved_msg: "Настройки сохранены",
     confirm_op: "Подтвердить действие?",
-    never_expires: "без срока"
+    never_expires: "без срока",
+    reset_2fa: "Сбросить 2FA",
+    copy_recovery: "Одноразовый код восстановления (скроется через 60 сек):",
+    webhook_allow: "Разрешённые локальные адреса вебхуков (через запятую)",
+    prev_page: "Назад",
+    next_page: "Далее"
   }
 };
 
@@ -101,6 +111,8 @@ const el = (s) => document.querySelector(s);
 let token = null;
 let lastData = null;
 let currentTab = "status";
+let usersOffset = 0;
+let logOffset = 0;
 
 function resolveLang() {
   const pref = localStorage.getItem("hina_admin_lang") || "auto";
@@ -165,6 +177,14 @@ async function manage(payload) {
     const box = el("#inviteOut");
     box.hidden = false;
     box.textContent = t("copy_invite") + " " + res.invite;
+    window._invTimer = setTimeout(() => { box.hidden = true; box.textContent = ""; }, 60000);
+    return;
+  }
+  if (res.recoveryCode) {
+    clearTimeout(window._invTimer);
+    const box = el("#inviteOut");
+    box.hidden = false;
+    box.textContent = t("copy_recovery") + " " + res.recoveryCode;
     window._invTimer = setTimeout(() => { box.hidden = true; box.textContent = ""; }, 60000);
     return;
   }
@@ -264,9 +284,26 @@ function renderPanel() {
           manage({ action: "set_quota", id: u.id, quotaMb: Number(val.trim()) });
         }
       };
-      actions.append(quotaBtn, toggleBtn, revokeBtn);
+      const resetBtn = document.createElement("button");
+      resetBtn.className = "secondary";
+      resetBtn.textContent = t("reset_2fa");
+      resetBtn.onclick = () => {
+        if (confirm(t("confirm_op"))) manage({ action: "reset_user_2fa", id: u.id, usersOffset, logOffset });
+      };
+      actions.append(quotaBtn, resetBtn, toggleBtn, revokeBtn);
       row.append(info, actions);
       view.append(row);
+    }
+    const pg = lastData.pagination || { usersOffset: 0, usersLimit: 50, totalUsers: lastData.users.length };
+    if (pg.totalUsers > pg.usersLimit) {
+      const nav = document.createElement("div");
+      nav.className = "controls";
+      const prev = document.createElement("button"); prev.className = "secondary"; prev.textContent = t("prev_page"); prev.disabled = pg.usersOffset <= 0;
+      prev.onclick = () => { usersOffset = Math.max(0, pg.usersOffset - pg.usersLimit); manage({ action: "list", usersOffset, logOffset }); };
+      const next = document.createElement("button"); next.className = "secondary"; next.textContent = t("next_page"); next.disabled = pg.usersOffset + pg.usersLimit >= pg.totalUsers;
+      next.onclick = () => { usersOffset = pg.usersOffset + pg.usersLimit; manage({ action: "list", usersOffset, logOffset }); };
+      nav.append(prev, next);
+      view.append(nav);
     }
   } else if (currentTab === "devices") {
     for (const d of lastData.devices) {
@@ -310,6 +347,15 @@ function renderPanel() {
       mkField(t("default_quota"), "defaultQuotaMb", lastData.settings.defaultQuotaMb),
       mkField(t("max_projects"), "maxProjectsPerUser", lastData.settings.maxProjectsPerUser)
     );
+    const whLabel = document.createElement("label");
+    whLabel.textContent = t("webhook_allow");
+    const whInp = document.createElement("input");
+    whInp.type = "text";
+    whInp.name = "webhookAllowedOrigins";
+    whInp.placeholder = "http://192.168.1.50:5678";
+    whInp.value = (lastData.settings.webhookAllowedOrigins || []).join(", ");
+    whLabel.append(whInp);
+    form.append(whLabel);
     const saveBtn = document.createElement("button");
     saveBtn.type = "submit";
     saveBtn.textContent = t("save_settings");
@@ -317,11 +363,18 @@ function renderPanel() {
     form.onsubmit = async (ev) => {
       ev.preventDefault();
       const fd = new FormData(form);
+      const origins = String(fd.get("webhookAllowedOrigins") || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
       await manage({
         action: "update_settings",
         trashRetentionDays: Number(fd.get("trashRetentionDays")),
         defaultQuotaMb: Number(fd.get("defaultQuotaMb")),
-        maxProjectsPerUser: Number(fd.get("maxProjectsPerUser"))
+        maxProjectsPerUser: Number(fd.get("maxProjectsPerUser")),
+        webhookAllowedOrigins: origins,
+        usersOffset,
+        logOffset
       });
       el("#alert").textContent = t("saved_msg");
     };
@@ -355,6 +408,17 @@ function renderPanel() {
       right.textContent = new Date(ev.date).toLocaleString();
       row.append(left, right);
       view.append(row);
+    }
+    const lpg = lastData.pagination || { logOffset: 0, logLimit: 50, totalLog: lastData.log.length };
+    if (lpg.totalLog > lpg.logLimit) {
+      const nav = document.createElement("div");
+      nav.className = "controls";
+      const prev = document.createElement("button"); prev.className = "secondary"; prev.textContent = t("prev_page"); prev.disabled = lpg.logOffset <= 0;
+      prev.onclick = () => { logOffset = Math.max(0, lpg.logOffset - lpg.logLimit); manage({ action: "list", usersOffset, logOffset }); };
+      const next = document.createElement("button"); next.className = "secondary"; next.textContent = t("next_page"); next.disabled = lpg.logOffset + lpg.logLimit >= lpg.totalLog;
+      next.onclick = () => { logOffset = lpg.logOffset + lpg.logLimit; manage({ action: "list", usersOffset, logOffset }); };
+      nav.append(prev, next);
+      view.append(nav);
     }
   }
 }
