@@ -69,6 +69,18 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
                     .execute(&mut *tx)
                     .await?;
             }
+            if v["action"] == "disable" {
+                query("UPDATE webhooks SET active=false WHERE actor=$1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                query(
+                    "DELETE FROM webhook_deliveries WHERE webhook_id IN (SELECT id FROM webhooks WHERE actor=$1)",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            }
             query("DELETE FROM sessions WHERE actor=$1 AND kind!='admin'")
                 .bind(id)
                 .execute(&mut *tx)
@@ -89,17 +101,17 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
                     .fetch_all(&mut *tx)
                     .await?;
             let blobs = if owned_projects.is_empty() {
-                query("DELETE FROM images WHERE actor=$1 RETURNING storage_key, thumb_key")
-                    .bind(id)
-                    .fetch_all(&mut *tx)
-                    .await?
+                Vec::new()
             } else {
-                query("DELETE FROM images WHERE actor=$1 OR project=ANY($2) RETURNING storage_key, thumb_key")
-                    .bind(id)
+                query("DELETE FROM images WHERE project=ANY($1) RETURNING storage_key, thumb_key")
                     .bind(&owned_projects)
                     .fetch_all(&mut *tx)
                     .await?
             };
+            query("UPDATE images SET actor=NULL WHERE actor=$1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
             query("DELETE FROM events WHERE actor=$1 OR project=ANY($2)")
                 .bind(id)
                 .bind(&owned_projects)
@@ -127,12 +139,9 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
                     .bind(&owned_projects)
                     .execute(&mut *tx)
                     .await?;
-                query("DELETE FROM projects WHERE owner_id=$1 AND parent IS NOT NULL")
+                // Detach all parent links before deleting owned projects to handle 3+ level trees.
+                query("UPDATE projects SET parent=NULL WHERE owner_id=$1 OR parent=ANY($2)")
                     .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-                // Detach any remaining foreign subprojects before deleting owned roots.
-                query("UPDATE projects SET parent=NULL WHERE parent=ANY($1)")
                     .bind(&owned_projects)
                     .execute(&mut *tx)
                     .await?;
@@ -372,7 +381,7 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
         Some("retry_webhook_item") => {
             let id = api::id(&v["id"])?;
             let mut tx = app.pool.begin().await?;
-            query("UPDATE webhook_deliveries SET next_due=now() WHERE id=$1")
+            query("UPDATE webhook_deliveries SET next_due=now(), attempts=0 WHERE id=$1")
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
@@ -393,7 +402,7 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
             let root = api::id(&v["root"])?;
             let family = api::id(&v["family"])?;
             let mut tx = app.pool.begin().await?;
-            query("UPDATE push_wakes SET due=now() WHERE root=$1 AND family=$2")
+            query("UPDATE push_wakes SET due=now(), attempts=0, last_error=NULL WHERE root=$1 AND family=$2")
                 .bind(root)
                 .bind(family)
                 .execute(&mut *tx)
@@ -453,9 +462,9 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
                 .await?
             } else {
                 query(
-                    "SELECT d.family,d.provider,d.endpoint,a.login FROM push_devices d \
-                     JOIN accounts a ON a.id=d.actor WHERE NOT a.disabled \
-                     ORDER BY d.changed DESC LIMIT 2",
+                    "SELECT DISTINCT ON (d.provider) d.family,d.provider,d.endpoint,a.login \
+                     FROM push_devices d JOIN accounts a ON a.id=d.actor WHERE NOT a.disabled \
+                     ORDER BY d.provider, d.changed DESC",
                 )
                 .fetch_all(&app.pool)
                 .await?
@@ -631,6 +640,20 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
 
     let invites_offset = v["invitesOffset"].as_i64().unwrap_or(0).max(0);
     let invites_limit = v["invitesLimit"].as_i64().unwrap_or(25).clamp(1, 100);
+
+    let global_total_users: i64 = query_scalar("SELECT count(*) FROM accounts WHERE NOT admin")
+        .fetch_one(&app.pool)
+        .await?;
+    let global_total_devices: i64 = query_scalar(
+        "SELECT count(*) FROM ( \
+           SELECT actor,expires,'native' AS kind FROM refresh_tokens WHERE NOT used \
+           UNION ALL \
+           SELECT actor,expires,kind FROM sessions WHERE kind IN ('api','mcp') \
+         ) d JOIN accounts a ON d.actor=a.id \
+         WHERE (d.expires>now() OR (d.expires IS NULL AND d.kind IN ('api','mcp')))",
+    )
+    .fetch_one(&app.pool)
+    .await?;
 
     let total_users: i64 =
         query_scalar("SELECT count(*) FROM accounts WHERE NOT admin AND ($1='' OR login ILIKE $2)")
@@ -832,8 +855,8 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
             "version": env!("CARGO_PKG_VERSION"),
             "uptimeSeconds": app.started_at.elapsed().as_secs(),
             "storageBackend": app.blobs.backend_name(),
-            "totalUsers": total_users,
-            "totalDevices": total_devices,
+            "totalUsers": global_total_users,
+            "totalDevices": global_total_devices,
             "totalLog": total_log,
             "totalProjects": total_projects,
             "totalTasks": total_tasks,

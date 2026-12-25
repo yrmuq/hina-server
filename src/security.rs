@@ -517,32 +517,70 @@ pub async fn purge_expired_trash(app: &App) -> Result<u64> {
             .and_then(|v: V| v.as_i64())
             .filter(|&d| (1..=3650).contains(&d))
             .unwrap_or(30);
+    let mut tx = app.pool.begin().await?;
     let deleted_tasks = query(
         "DELETE FROM tasks WHERE deleted_at IS NOT NULL AND deleted_at < now() - make_interval(days => $1)",
     )
     .bind(days as i32)
-    .execute(&app.pool)
+    .execute(&mut *tx)
     .await?
     .rows_affected();
-    let deleted_projects = query(
-        "DELETE FROM projects p WHERE p.deleted_at IS NOT NULL \
+    let proj_ids: Vec<Uuid> = query_scalar(
+        "SELECT p.id FROM projects p WHERE p.deleted_at IS NOT NULL \
          AND p.deleted_at < now() - make_interval(days => $1) \
          AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.project=p.id) \
          AND NOT EXISTS(SELECT 1 FROM projects c WHERE c.parent=p.id)",
     )
     .bind(days as i32)
-    .execute(&app.pool)
-    .await?
-    .rows_affected();
-    // Clean up orphaned images whose project was deleted or unreferenced for > 24h after trash purge.
-    let orphans = query(
-        "DELETE FROM images i WHERE i.created < now() - interval '24 hours' \
-         AND NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=i.project) \
-         RETURNING storage_key, thumb_key",
-    )
-    .fetch_all(&app.pool)
+    .fetch_all(&mut *tx)
     .await?;
-    for row in orphans {
+    let mut blobs = Vec::new();
+    let mut deleted_projects = 0u64;
+    if !proj_ids.is_empty() {
+        blobs.extend(
+            query("DELETE FROM images WHERE project=ANY($1) RETURNING storage_key, thumb_key")
+                .bind(&proj_ids)
+                .fetch_all(&mut *tx)
+                .await?,
+        );
+        query("DELETE FROM events WHERE project=ANY($1)")
+            .bind(&proj_ids)
+            .execute(&mut *tx)
+            .await?;
+        query("DELETE FROM members WHERE project=ANY($1)")
+            .bind(&proj_ids)
+            .execute(&mut *tx)
+            .await?;
+        query("DELETE FROM task_changes WHERE project=ANY($1)")
+            .bind(&proj_ids)
+            .execute(&mut *tx)
+            .await?;
+        query("DELETE FROM project_clocks WHERE project=ANY($1)")
+            .bind(&proj_ids)
+            .execute(&mut *tx)
+            .await?;
+        query("DELETE FROM push_wakes WHERE root=ANY($1)")
+            .bind(&proj_ids)
+            .execute(&mut *tx)
+            .await?;
+        deleted_projects = query("DELETE FROM projects WHERE id=ANY($1)")
+            .bind(&proj_ids)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    }
+    // Clean up orphaned images whose project was deleted or unreferenced for > 24h after trash purge.
+    blobs.extend(
+        query(
+            "DELETE FROM images i WHERE i.created < now() - interval '24 hours' \
+             AND NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=i.project) \
+             RETURNING storage_key, thumb_key",
+        )
+        .fetch_all(&mut *tx)
+        .await?,
+    );
+    tx.commit().await?;
+    for row in blobs {
         if let Some(sk) = row.get::<Option<String>, _>("storage_key") {
             let _ = app.blobs.delete(&sk).await;
         }
@@ -588,7 +626,9 @@ pub async fn cleanup(app: App) {
         {
             eprintln!("HINA-DB01 audit cleanup failed");
         }
-        let _ = purge_expired_trash(&app).await;
+        if let Err(e) = purge_expired_trash(&app).await {
+            eprintln!("HINA-DB01 trash purge failed: {}", e.slug);
+        }
         tokio::time::sleep(std::time::Duration::from_secs(300)).await;
     }
 }

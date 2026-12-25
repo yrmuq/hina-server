@@ -152,7 +152,7 @@ pub async fn enqueue(
          SELECT d.family,p.id,gen_random_uuid() FROM projects p JOIN push_devices d ON \
          (p.owner_id=d.actor OR EXISTS(SELECT 1 FROM members m WHERE m.actor=d.actor AND m.project=p.id AND {member_filter})) \
          WHERE p.id=ANY($1) AND d.family IS DISTINCT FROM $2 \
-         ORDER BY d.family,p.id ON CONFLICT(family,root) DO UPDATE SET ticket=excluded.ticket,due=least(push_wakes.due,now()+interval '3 seconds'),attempts=0"
+         ORDER BY d.family,p.id ON CONFLICT(family,root) DO UPDATE SET ticket=excluded.ticket,due=least(push_wakes.due,now()+interval '3 seconds'),attempts=0,last_error=NULL"
     );
     query(sqlx_core::sql_str::AssertSqlSafe(sql))
         .bind(roots)
@@ -244,7 +244,7 @@ async fn dispatch(app: &App) -> Result<usize> {
             let attempts: i32 = row.get("attempts");
             let device = query(
                 "SELECT d.provider,d.endpoint FROM push_devices d JOIN accounts a ON a.id=d.actor \
-                 JOIN projects p ON p.id=$2 WHERE family=$1 AND NOT a.disabled \
+                 JOIN projects p ON p.id=$2 WHERE family=$1 AND NOT a.disabled AND p.deleted_at IS NULL \
                  AND EXISTS(SELECT 1 FROM refresh_tokens r WHERE r.actor=d.actor AND r.family=d.family AND NOT r.used AND r.expires>now()) \
                  AND (p.owner_id=d.actor OR EXISTS(SELECT 1 FROM members WHERE project=p.id AND actor=d.actor))",
             )
@@ -271,7 +271,7 @@ async fn dispatch(app: &App) -> Result<usize> {
                         .await?;
                 }
                 Err(err) if attempts >= 5 => {
-                    let _ = err;
+                    eprintln!("HINA-PUSH02 dropping wake after {attempts} attempts: {err}");
                     query("DELETE FROM push_wakes WHERE family=$1 AND root=$2 AND ticket=$3")
                         .bind(family)
                         .bind(root)

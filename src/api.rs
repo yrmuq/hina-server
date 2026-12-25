@@ -478,8 +478,12 @@ pub async fn create(State(app): State<App>, h: HeaderMap, Json(body): Json<V>) -
     add(&app, &a, body, key).await
 }
 
-async fn update(app: &App, a: &Auth, task: Uuid, patch: &V) -> Reply {
-    if !a.can("tasks:update") {
+async fn update_inner(app: &App, a: &Auth, task: Uuid, patch: &V, delete_only: bool) -> Reply {
+    if delete_only {
+        if !a.can("tasks:delete") {
+            return Err(denied());
+        }
+    } else if !a.can("tasks:update") {
         return Err(denied());
     }
     let current = tasks::run(app, a, &json!({"changes": []})).await?.0;
@@ -563,25 +567,22 @@ pub async fn patch(
     Json(body): Json<V>,
 ) -> Reply {
     let a = api_or_native(&app, &h).await?;
-    update(&app, &a, task, &body).await
+    update_inner(&app, &a, task, &body, false).await
 }
 
 pub async fn delete_task(State(app): State<App>, Path(task): Path<Uuid>, h: HeaderMap) -> Reply {
     let a = api_or_native(&app, &h).await?;
-    if !a.can("tasks:delete") {
-        return Err(denied());
-    }
-    update(&app, &a, task, &json!({"deleted": true})).await
+    update_inner(&app, &a, task, &json!({"deleted": true}), true).await
 }
 
 pub async fn restore_task(State(app): State<App>, Path(task): Path<Uuid>, h: HeaderMap) -> Reply {
     let a = api_or_native(&app, &h).await?;
-    update(&app, &a, task, &json!({"deleted": false})).await
+    update_inner(&app, &a, task, &json!({"deleted": false}), false).await
 }
 
 pub async fn complete_task(State(app): State<App>, Path(task): Path<Uuid>, h: HeaderMap) -> Reply {
     let a = api_or_native(&app, &h).await?;
-    update(&app, &a, task, &json!({"done": true})).await
+    update_inner(&app, &a, task, &json!({"done": true}), false).await
 }
 
 pub async fn undo_task(State(app): State<App>, Path(task): Path<Uuid>, h: HeaderMap) -> Reply {
@@ -865,30 +866,44 @@ pub async fn mcp(
                     add(&app, &a, args.clone(), Uuid::new_v4()).await?.0
                 }
                 "update_task" if a.can("tasks:update") => {
-                    update(&app, &a, id(&args["id"])?, args).await?.0
+                    update_inner(&app, &a, id(&args["id"])?, args, false)
+                        .await?
+                        .0
                 }
                 "complete_task" if a.can("tasks:update") => {
-                    update(&app, &a, id(&args["id"])?, &json!({"done": true}))
+                    update_inner(&app, &a, id(&args["id"])?, &json!({"done": true}), false)
                         .await?
                         .0
                 }
                 "delete_task" if a.can("tasks:delete") => {
-                    update(&app, &a, id(&args["id"])?, &json!({"deleted": true}))
+                    update_inner(&app, &a, id(&args["id"])?, &json!({"deleted": true}), true)
                         .await?
                         .0
                 }
                 "restore_task" if a.can("tasks:update") => {
-                    update(&app, &a, id(&args["id"])?, &json!({"deleted": false}))
-                        .await?
-                        .0
+                    update_inner(
+                        &app,
+                        &a,
+                        id(&args["id"])?,
+                        &json!({"deleted": false}),
+                        false,
+                    )
+                    .await?
+                    .0
                 }
                 "move_task" if a.can("tasks:update") => {
                     let target = id(&args["project"])?;
-                    update(&app, &a, id(&args["id"])?, &json!({"project": target}))
-                        .await?
-                        .0
+                    update_inner(
+                        &app,
+                        &a,
+                        id(&args["id"])?,
+                        &json!({"project": target}),
+                        false,
+                    )
+                    .await?
+                    .0
                 }
-                "create_subtask" if a.can("tasks:update") => {
+                "create_subtask" if a.can("tasks:create") => {
                     let root_tid = id(&args["taskId"])?;
                     let parent_tid = if args["parent"].is_string() {
                         id(&args["parent"])?
@@ -963,7 +978,17 @@ pub async fn mcp(
                         return Err(ssrf_blocked());
                     }
                     if let Some(host) = parsed.host_str() {
-                        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                        let clean_host = host
+                            .trim_start_matches('[')
+                            .trim_end_matches(']')
+                            .trim_end_matches('.');
+                        if clean_host.eq_ignore_ascii_case("localhost")
+                            || clean_host.ends_with(".local")
+                            || clean_host.ends_with(".internal")
+                        {
+                            return Err(ssrf_blocked());
+                        }
+                        if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
                             if webhooks::is_private_ip(ip) {
                                 return Err(ssrf_blocked());
                             }
@@ -976,7 +1001,9 @@ pub async fn mcp(
                         .ok_or_else(not_found)?;
                     let mut imgs = base["images"].as_array().cloned().unwrap_or_default();
                     imgs.push(json!({"url": raw_url}));
-                    update(&app, &a, tid, &json!({"images": imgs})).await?.0
+                    update_inner(&app, &a, tid, &json!({"images": imgs}), false)
+                        .await?
+                        .0
                 }
                 _ => return Err(denied()),
             };

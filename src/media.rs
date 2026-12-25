@@ -426,7 +426,7 @@ pub async fn upload(
     };
     let storage_key = format!("attachments/{id}.{ext}");
     let thumb_key = format!("thumbnails/{id}.{ext}");
-    let total_size = normalized.bytes.len() as i64;
+    let total_size = (normalized.bytes.len() + normalized.thumb_bytes.len()) as i64;
 
     // Check per-user or default server storage quota before writing blob.
     let quota = effective_user_quota(&app.pool, a.uid).await?;
@@ -451,40 +451,63 @@ pub async fn upload(
         return Err(e);
     }
 
-    let mut tx = app.pool.begin().await?;
-    query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+    let db_res: Result<()> = async {
+        let mut tx = app.pool.begin().await?;
+        query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(a.uid)
+            .execute(&mut *tx)
+            .await?;
+        query("SELECT actor FROM members WHERE actor=$1 FOR SHARE")
+            .bind(a.uid)
+            .execute(&mut *tx)
+            .await?;
+        let root_ok: Option<Uuid> = query_scalar(
+            "SELECT p.root FROM projects p WHERE p.id=$1 AND p.deleted_at IS NULL \
+             AND (p.owner_id=$2 OR EXISTS(SELECT 1 FROM members WHERE actor=$2 AND project=p.root AND role<>'viewer'))",
+        )
+        .bind(project)
         .bind(a.uid)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(root_id) = root_ok else {
+            return Err(denied());
+        };
+        if !a.allows_root(root_id) {
+            return Err(denied());
+        }
+        let locked_total: i64 =
+            query_scalar("SELECT coalesce(sum(size_bytes),0)::bigint FROM images WHERE actor=$1")
+                .bind(a.uid)
+                .fetch_one(&mut *tx)
+                .await?;
+        if locked_total + total_size > quota {
+            return Err(payload_too_large("quota"));
+        }
+        query(
+            "INSERT INTO images(id,actor,project,mime,content,storage_key,thumb_key,size_bytes,width,height,sha256) \
+             VALUES($1,$2,$3,$4,NULL,$5,$6,$7,$8,$9,$10)",
+        )
+        .bind(id)
+        .bind(a.uid)
+        .bind(project)
+        .bind(normalized.mime)
+        .bind(&storage_key)
+        .bind(&thumb_key)
+        .bind(total_size)
+        .bind(normalized.width)
+        .bind(normalized.height)
+        .bind(&normalized.sha256)
         .execute(&mut *tx)
         .await?;
-    allowed(&app, &a, project).await?;
-    let locked_total: i64 =
-        query_scalar("SELECT coalesce(sum(size_bytes),0)::bigint FROM images WHERE actor=$1")
-            .bind(a.uid)
-            .fetch_one(&mut *tx)
-            .await?;
-    if locked_total + total_size > quota {
-        drop(tx);
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(e) = db_res {
         let _ = app.blobs.delete(&storage_key).await;
         let _ = app.blobs.delete(&thumb_key).await;
-        return Err(payload_too_large("quota"));
+        return Err(e);
     }
-    query(
-        "INSERT INTO images(id,actor,project,mime,content,storage_key,thumb_key,size_bytes,width,height,sha256) \
-         VALUES($1,$2,$3,$4,NULL,$5,$6,$7,$8,$9,$10)",
-    )
-    .bind(id)
-    .bind(a.uid)
-    .bind(project)
-    .bind(normalized.mime)
-    .bind(&storage_key)
-    .bind(&thumb_key)
-    .bind(total_size)
-    .bind(normalized.width)
-    .bind(normalized.height)
-    .bind(&normalized.sha256)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
     Ok(Json(json!({
         "uploadId": id,
         "mime": normalized.mime,

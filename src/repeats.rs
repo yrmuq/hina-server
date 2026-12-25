@@ -170,14 +170,14 @@ pub fn extract_rule(task: &Value) -> Option<RecurrenceRule> {
     None
 }
 
-fn days_in_month(year: i32, month: u32) -> u32 {
-    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
-    let next = first.checked_add_months(Months::new(1)).unwrap();
-    (next - first).num_days() as u32
+fn days_in_month(year: i32, month: u32) -> Option<u32> {
+    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+    let next = first.checked_add_months(Months::new(1))?;
+    Some((next - first).num_days() as u32)
 }
 
 fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, nth: i8) -> Option<NaiveDate> {
-    let total = days_in_month(year, month);
+    let total = days_in_month(year, month)?;
     if nth > 0 {
         let first = NaiveDate::from_ymd_opt(year, month, 1)?;
         let first_wd = first.weekday().num_days_from_monday() as i32;
@@ -206,7 +206,9 @@ fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, nth: i8) -> Opt
 }
 
 fn dates_in_month(year: i32, month: u32, anchor: u32, rule: &RecurrenceRule) -> Vec<NaiveDate> {
-    let total = days_in_month(year, month);
+    let Some(total) = days_in_month(year, month) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     if !rule.monthly_days.is_empty() || !rule.monthly_weekdays.is_empty() {
         for &d in &rule.monthly_days {
@@ -323,7 +325,7 @@ pub fn step_scheduled(current: NaiveDate, anchor: u32, rule: &RecurrenceRule) ->
                 let target = current
                     .with_day(1)?
                     .checked_add_months(Months::new(months))?;
-                let last = days_in_month(target.year(), target.month());
+                let last = days_in_month(target.year(), target.month())?;
                 return target.with_day(anchor.min(last));
             }
             let mut months_list: Vec<u32> = if rule.by_month.is_empty() {

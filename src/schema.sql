@@ -247,7 +247,11 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries(
  attempts integer NOT NULL DEFAULT 0,
  next_due timestamptz NOT NULL DEFAULT now(),
  last_error text,
+ project uuid,
+ root uuid,
  created_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS last_error text;
+ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS project uuid;
+ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS root uuid;
 CREATE INDEX IF NOT EXISTS webhook_deliveries_due ON webhook_deliveries(next_due);

@@ -70,11 +70,17 @@ pub async fn fetch_preferences(tx: &mut security::Tx<'_>, uid: Uuid) -> Result<V
     .fetch_optional(&mut **tx)
     .await?;
     if let Some(r) = row {
+        let user_color: String = query_scalar("SELECT color FROM accounts WHERE id=$1")
+            .bind(uid)
+            .fetch_optional(&mut **tx)
+            .await?
+            .unwrap_or_default();
         Ok(json!({
             "inboxProject": r.get::<Option<Uuid>, _>("inbox_project"),
             "dateProject": r.get::<Option<Uuid>, _>("date_project"),
             "defaultReminderTime": r.get::<String, _>("default_reminder_time"),
             "sortMode": r.get::<String, _>("sort_mode"),
+            "userColor": user_color,
             "extra": r.get::<V, _>("extra"),
             "rev": r.get::<i64, _>("rev"),
         }))
@@ -91,11 +97,17 @@ pub async fn fetch_preferences(tx: &mut security::Tx<'_>, uid: Uuid) -> Result<V
         .bind(uid)
         .fetch_optional(&mut **tx)
         .await?;
+        let user_color: String = query_scalar("SELECT color FROM accounts WHERE id=$1")
+            .bind(uid)
+            .fetch_optional(&mut **tx)
+            .await?
+            .unwrap_or_default();
         Ok(json!({
             "inboxProject": inbox,
             "dateProject": date,
             "defaultReminderTime": "09:00",
             "sortMode": "manual",
+            "userColor": user_color,
             "extra": {},
             "rev": 0
         }))
@@ -248,7 +260,13 @@ pub async fn list_projects_api(
 pub async fn create_or_share_project(app: &App, a: &Auth, v: &V) -> Reply {
     let mut tx = app.pool.begin().await?;
     if let Some(login) = v["share"].as_str() {
+        if !a.can("projects:write") {
+            return Err(denied());
+        }
         let root = api::id(&v["project"])?;
+        if !a.allows_root(root) {
+            return Err(denied());
+        }
         let allowed: bool = query_scalar(
             "SELECT EXISTS(SELECT 1 FROM projects WHERE owner_id=$1 AND id=$2 AND root=id AND deleted_at IS NULL AND name NOT IN ('inbox','date'))",
         )
@@ -274,6 +292,9 @@ pub async fn create_or_share_project(app: &App, a: &Auth, v: &V) -> Reply {
                 .bind(user)
                 .execute(&mut *tx)
                 .await?;
+            tx.commit().await?;
+            let _ = app.updates.send(root);
+            return Ok(Json(json!({"ok": true})));
         } else {
             let color = v["color"].as_str().unwrap_or("");
             if !valid_color(color) {
@@ -586,7 +607,7 @@ pub async fn delete_project(State(app): State<App>, Path(id): Path<Uuid>, h: Hea
         .await?;
     let trashed_rows = query(
         "UPDATE tasks SET deleted_at=COALESCE(deleted_at,now()), \
-         body=jsonb_set(body,'{deleted}','true'::jsonb,true), rev=rev+1, updated=now() \
+         body=jsonb_set(jsonb_set(body,'{deleted}','true'::jsonb,true),'{deletedAt}',to_jsonb(now()::text),true), rev=rev+1, updated=now() \
          WHERE project=ANY($1) RETURNING project, id",
     )
     .bind(&sub_ids)
@@ -621,7 +642,18 @@ pub async fn restore_project(State(app): State<App>, Path(id): Path<Uuid>, h: He
     if owner != a.uid || !a.allows_root(root) {
         return Err(denied());
     }
-    // Detach restored subproject if its parent project is still trashed.
+    // Detach restored subproject (and rebase root across its subtree) if its parent is still trashed.
+    let sub_ids: Vec<Uuid> = query_scalar(
+        "WITH RECURSIVE tree AS ( \
+           SELECT id FROM projects WHERE id=$1 \
+           UNION ALL \
+           SELECT p.id FROM projects p JOIN tree t ON p.parent=t.id \
+         ) SELECT id FROM tree",
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut active_root = root;
     if let Some(pid) = parent {
         let par_deleted: bool =
             query_scalar("SELECT deleted_at IS NOT NULL FROM projects WHERE id=$1")
@@ -634,18 +666,14 @@ pub async fn restore_project(State(app): State<App>, Path(id): Path<Uuid>, h: He
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
+            query("UPDATE projects SET root=$1 WHERE id=ANY($2)")
+                .bind(id)
+                .bind(&sub_ids)
+                .execute(&mut *tx)
+                .await?;
+            active_root = id;
         }
     }
-    let sub_ids: Vec<Uuid> = query_scalar(
-        "WITH RECURSIVE tree AS ( \
-           SELECT id FROM projects WHERE id=$1 \
-           UNION ALL \
-           SELECT p.id FROM projects p JOIN tree t ON p.parent=t.id \
-         ) SELECT id FROM tree",
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
     query("UPDATE projects SET deleted_at=NULL, updated_at=now() WHERE id=ANY($1)")
         .bind(&sub_ids)
         .execute(&mut *tx)
@@ -664,7 +692,7 @@ pub async fn restore_project(State(app): State<App>, Path(id): Path<Uuid>, h: He
     }
     writes.commit(&mut tx).await?;
     tx.commit().await?;
-    let _ = app.updates.send(root);
+    let _ = app.updates.send(active_root);
     Ok(Json(json!({"ok": true, "restored": sub_ids.len()})))
 }
 
@@ -675,7 +703,7 @@ pub async fn update_member_settings(
     Json(v): Json<V>,
 ) -> Reply {
     let a = project_actor(&app, &h).await?;
-    if !a.can("projects:write") {
+    if !a.can("projects:write") || !a.allows_root(root) {
         return Err(denied());
     }
     let mut tx = app.pool.begin().await?;
@@ -872,13 +900,28 @@ fn merge(old: &V, base: &V, edit: &V) -> Result<V> {
         return Err(invalid());
     }
     if let Some(rec) = out.get("recurrence").filter(|v| !v.is_null()) {
-        let parsed: repeats::RecurrenceRule =
-            serde_json::from_value(rec.clone()).map_err(|_| invalid())?;
-        if !repeats::validate_rule(&parsed) {
-            return Err(invalid());
+        if out["daily"] == false
+            || out["repeat"].as_str() == Some("")
+                && old["repeat"].as_str().is_some_and(|s| !s.is_empty())
+        {
+            out.as_object_mut()
+                .ok_or_else(invalid)?
+                .remove("recurrence");
+            out["daily"] = json!(false);
+            out["repeat"] = json!("");
+        } else {
+            let mut parsed: repeats::RecurrenceRule =
+                serde_json::from_value(rec.clone()).map_err(|_| invalid())?;
+            if !repeats::validate_rule(&parsed) {
+                return Err(invalid());
+            }
+            if let Some(old_cnt) = old["recurrence"]["completedCount"].as_u64() {
+                parsed.completed_count = old_cnt as u32;
+                out["recurrence"]["completedCount"] = json!(old_cnt);
+            }
+            out["daily"] = json!(true);
+            out["repeat"] = json!(parsed.freq);
         }
-        out["daily"] = json!(true);
-        out["repeat"] = json!(parsed.freq);
     }
     // Older series could carry a null checklist after the first completion.
     if out.get("subtasks").is_some_and(V::is_null) {
@@ -895,12 +938,7 @@ fn merge(old: &V, base: &V, edit: &V) -> Result<V> {
     if out["daily"] == true && out["day"].as_str().unwrap_or("").is_empty() {
         return Err(invalid());
     }
-    if out["daily"] == true
-        && (out["day"] != old["day"]
-            || out["repeat"] != old["repeat"]
-            || out["recurrence"] != old["recurrence"]
-            || !old["anchorDay"].is_number())
-    {
+    if out["daily"] == true && (out["day"] != old["day"] || !old["anchorDay"].is_number()) {
         let day = out["day"]
             .as_str()
             .and_then(|d| d.parse::<chrono::NaiveDate>().ok())
@@ -979,7 +1017,7 @@ async fn materialize_inline_subtasks(
             .get("id")
             .and_then(|v| api::id(v).ok())
             .unwrap_or_else(Uuid::new_v4);
-        if cid == root_id || !known_ids.insert(cid) {
+        if cid == root_id || known_ids.contains(&cid) {
             continue;
         }
         let title = item["title"].as_str().unwrap_or("").trim();
@@ -999,7 +1037,11 @@ async fn materialize_inline_subtasks(
             .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
             .map(|d| d.to_string());
         let done = item["done"] == true;
-        let sort_order = item["sortOrder"].as_str().unwrap_or("n").to_owned();
+        let sort_order = item["sortOrder"]
+            .as_str()
+            .filter(|s| s.len() <= 64)
+            .unwrap_or("n")
+            .to_owned();
         let mut child_body = json!({
             "id": cid,
             "project": project,
@@ -1020,11 +1062,21 @@ async fn materialize_inline_subtasks(
             "color",
         ] {
             if let Some(val) = item.get(k).filter(|v| !v.is_null()) {
+                if k == "color" && !val.as_str().is_some_and(valid_color) {
+                    continue;
+                }
+                if k == "time"
+                    && !val.as_str().is_some_and(|t| {
+                        t.is_empty() || chrono::NaiveTime::parse_from_str(t, "%H:%M").is_ok()
+                    })
+                {
+                    continue;
+                }
                 child_body[k] = val.clone();
             }
         }
         let tags = extract_tags(&child_body);
-        query(
+        let inserted = query(
             "INSERT INTO tasks(id,project,parent,body,due_day,done,deleted_at,sort_order,tags) \
              VALUES($1,$2,$3,$4,$5::date,$6,NULL,$7,$8) ON CONFLICT(id) DO NOTHING",
         )
@@ -1037,9 +1089,13 @@ async fn materialize_inline_subtasks(
         .bind(&sort_order)
         .bind(&tags)
         .execute(&mut **tx)
-        .await?;
-        if let Some(w) = writes.as_deref_mut() {
-            w.record(project, cid);
+        .await?
+        .rows_affected();
+        if inserted == 1 {
+            known_ids.insert(cid);
+            if let Some(w) = writes.as_deref_mut() {
+                w.record(project, cid);
+            }
         }
     }
     Ok(())
@@ -1062,7 +1118,7 @@ async fn validate_parent_chain(
         if cid == task_id {
             return Err(invalid());
         }
-        let row = query("SELECT project, parent FROM tasks WHERE id=$1")
+        let row = query("SELECT project, parent FROM tasks WHERE id=$1 FOR SHARE")
             .bind(cid)
             .fetch_optional(&mut **tx)
             .await?
@@ -1075,16 +1131,22 @@ async fn validate_parent_chain(
     Err(invalid())
 }
 
-async fn fetch_descendants(tx: &mut security::Tx<'_>, root_id: Uuid) -> Result<Vec<(Uuid, Uuid)>> {
+async fn fetch_descendants(
+    tx: &mut security::Tx<'_>,
+    root_id: Uuid,
+    expected_project: Uuid,
+) -> Result<Vec<(Uuid, Uuid)>> {
     let rows = query(
         "WITH RECURSIVE tree AS ( \
-           SELECT id, project, 1 AS depth FROM tasks WHERE parent = $1 \
+           SELECT t.id, t.project, 1 AS depth FROM tasks t \
+           WHERE t.parent = $1 AND t.project = $2 \
            UNION ALL \
            SELECT t.id, t.project, tree.depth + 1 FROM tasks t \
-           JOIN tree ON t.parent = tree.id WHERE tree.depth < 64 \
+           JOIN tree ON t.parent = tree.id WHERE t.project = $2 AND tree.depth < 64 \
          ) SELECT id, project FROM tree",
     )
     .bind(root_id)
+    .bind(expected_project)
     .fetch_all(&mut **tx)
     .await?;
     Ok(rows
@@ -1127,7 +1189,10 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         .ok_or_else(denied)?;
     let mut writes = delta::Writes::default();
     let mut touched = std::collections::HashSet::new();
-    let mut last_action: Option<&'static str> = None;
+    let mut root_actions: std::collections::BTreeMap<
+        Uuid,
+        std::collections::BTreeSet<&'static str>,
+    > = std::collections::BTreeMap::new();
 
     for c in changes {
         let edit = &c["body"];
@@ -1403,16 +1468,19 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                     .bind(&s_tags)
                     .execute(&mut *tx)
                     .await?;
-                    // Clone non-deleted descendant subtasks onto the successor occurrence with done=false.
+                    // Clone non-deleted descendant subtasks in the same project onto the successor occurrence.
                     let desc_rows = query(
                         "WITH RECURSIVE tree AS ( \
-                           SELECT id, parent, body, sort_order, tags, 1 AS depth FROM tasks WHERE parent=$1 AND deleted_at IS NULL \
+                           SELECT id, parent, body, sort_order, tags, 1 AS depth FROM tasks \
+                           WHERE parent=$1 AND project=$2 AND deleted_at IS NULL \
                            UNION ALL \
                            SELECT t.id, t.parent, t.body, t.sort_order, t.tags, tree.depth + 1 FROM tasks t \
-                           JOIN tree ON t.parent = tree.id WHERE t.deleted_at IS NULL AND tree.depth < 64 \
+                           JOIN tree ON t.parent = tree.id \
+                           WHERE t.project=$2 AND t.deleted_at IS NULL AND tree.depth < 64 \
                          ) SELECT id, parent, body, sort_order, tags FROM tree ORDER BY depth LIMIT 100",
                     )
                     .bind(id)
+                    .bind(project)
                     .fetch_all(&mut *tx)
                     .await?;
                     let mut id_map = std::collections::HashMap::new();
@@ -1547,7 +1615,12 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
             let trashed_now = body["deleted"] == true && old["deleted"] != true;
             let restored_now = old["deleted"] == true && body["deleted"] != true;
             if moved_proj || trashed_now || restored_now {
-                let descs = fetch_descendants(&mut tx, id).await?;
+                let desc_proj = if moved_proj {
+                    api::id(&old["project"]).unwrap_or(project)
+                } else {
+                    project
+                };
+                let descs = fetch_descendants(&mut tx, id, desc_proj).await?;
                 if !descs.is_empty() {
                     let desc_ids: Vec<Uuid> = descs.iter().map(|(did, _)| *did).collect();
                     if moved_proj {
@@ -1635,7 +1708,7 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         } else {
             "edit"
         };
-        last_action = Some(action);
+        root_actions.entry(current_root).or_default().insert(action);
         query("INSERT INTO events(project,actor,task,action) VALUES($1,$2,$3,$4)")
             .bind(project)
             .bind(a.uid)
@@ -1680,13 +1753,11 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
     .fetch_all(&mut *tx)
     .await?;
     let preferences = fetch_preferences(&mut tx, a.uid).await?;
-    push::enqueue(
-        &mut tx,
-        &touched.iter().copied().collect::<Vec<_>>(),
-        a.family,
-        last_action,
-    )
-    .await?;
+    for (root_id, actions) in &root_actions {
+        for act in actions {
+            push::enqueue(&mut tx, &[*root_id], a.family, Some(act)).await?;
+        }
+    }
     tx.commit().await?;
     for root in touched {
         let _ = app.updates.send(root);
@@ -1749,7 +1820,7 @@ pub async fn undo_task(app: &App, a: &Auth, task_id: Uuid) -> Reply {
             if srev > 1 || sdone || sdel {
                 return Err(conflict("successor_modified"));
             }
-            let sdescs = fetch_descendants(&mut tx, succ_id).await?;
+            let sdescs = fetch_descendants(&mut tx, succ_id, proj).await?;
             let sdesc_ids: Vec<Uuid> = sdescs.iter().map(|(d, _)| *d).collect();
             if !sdesc_ids.is_empty() {
                 let touched_any: bool = query_scalar(
@@ -1788,10 +1859,19 @@ pub async fn undo_task(app: &App, a: &Auth, task_id: Uuid) -> Reply {
         }
     }
     let rev: i64 = row.get("rev");
+    if body["deleted"] == true {
+        return Err(conflict("trashed"));
+    }
     body["rev"] = json!(rev + 1);
     query("UPDATE tasks SET body=$2, done=false, rev=rev+1, updated=now() WHERE id=$1")
         .bind(task_id)
         .bind(&body)
+        .execute(&mut *tx)
+        .await?;
+    query("INSERT INTO events(project,actor,task,action) VALUES($1,$2,$3,'edit')")
+        .bind(proj)
+        .bind(a.uid)
+        .bind(task_id)
         .execute(&mut *tx)
         .await?;
     writes.record(proj, task_id);
@@ -1818,7 +1898,23 @@ pub async fn purge_trash_item(
         return Err(denied());
     }
     let mut tx = app.pool.begin().await?;
+    query("SELECT actor FROM members WHERE actor=$1 FOR SHARE")
+        .bind(a.uid)
+        .execute(&mut *tx)
+        .await?;
     let projects = fetch_projects(&mut tx, &a).await?;
+    let can_write_proj = |id: Uuid| {
+        projects
+            .iter()
+            .find(|p| p["id"] == id.to_string())
+            .is_some_and(|p| {
+                p["owner"] == a.uid.to_string()
+                    || p["members"].as_array().is_some_and(|ms| {
+                        ms.iter()
+                            .any(|m| m["id"] == a.uid.to_string() && m["role"] != "viewer")
+                    })
+            })
+    };
     let row = query(
         "SELECT project, (deleted_at IS NOT NULL) AS is_deleted FROM tasks WHERE id=$1 FOR UPDATE",
     )
@@ -1828,16 +1924,21 @@ pub async fn purge_trash_item(
     .ok_or_else(not_found)?;
     let proj: Uuid = row.get("project");
     let is_del: bool = row.get("is_deleted");
-    if !is_del || !projects.iter().any(|p| p["id"] == proj.to_string()) {
+    if !is_del || !can_write_proj(proj) {
         return Err(denied());
     }
-    let descs = fetch_descendants(&mut tx, task_id).await?;
-    let mut ids: Vec<Uuid> = descs.iter().map(|(d, _)| *d).collect();
+    let descs = fetch_descendants(&mut tx, task_id, proj).await?;
+    let mut ids: Vec<Uuid> = descs
+        .iter()
+        .filter(|(_, p)| *p == proj)
+        .map(|(d, _)| *d)
+        .collect();
     ids.push(task_id);
     let deleted_rows = query(
-        "DELETE FROM tasks WHERE id=ANY($1) AND deleted_at IS NOT NULL RETURNING project, id",
+        "DELETE FROM tasks WHERE id=ANY($1) AND project=$2 AND deleted_at IS NOT NULL RETURNING project, id",
     )
     .bind(&ids)
+    .bind(proj)
     .fetch_all(&mut *tx)
     .await?;
     let removed = deleted_rows.len() as u64;
@@ -1870,7 +1971,8 @@ pub async fn purge_all_trash(State(app): State<App>, h: HeaderMap) -> Reply {
             .fetch_all(&mut *tx)
             .await?
             .into_iter()
-            .map(|r| (r.get("id"), r.get("root")))
+            .map(|r| (r.get::<Uuid, _>("id"), r.get::<Uuid, _>("root")))
+            .filter(|(_, root)| a.allows_root(*root))
             .collect();
     if owned_projects.is_empty() {
         return Ok(Json(json!({"purged": 0})));
@@ -1888,16 +1990,57 @@ pub async fn purge_all_trash(State(app): State<App>, h: HeaderMap) -> Reply {
         writes.record(r.get("project"), r.get("id"));
     }
     writes.commit(&mut tx).await?;
-    let purged_projects = query(
-        "DELETE FROM projects p WHERE p.owner_id=$1 AND p.deleted_at IS NOT NULL \
+    let empty_proj_ids: Vec<Uuid> = query_scalar(
+        "SELECT p.id FROM projects p WHERE p.id=ANY($1) AND p.owner_id=$2 AND p.deleted_at IS NOT NULL \
          AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.project=p.id) \
          AND NOT EXISTS(SELECT 1 FROM projects c WHERE c.parent=p.id)",
     )
+    .bind(&proj_ids)
     .bind(a.uid)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut blobs = Vec::new();
+    let mut purged_projects = 0u64;
+    if !empty_proj_ids.is_empty() {
+        blobs = query("DELETE FROM images WHERE project=ANY($1) RETURNING storage_key, thumb_key")
+            .bind(&empty_proj_ids)
+            .fetch_all(&mut *tx)
+            .await?;
+        query("DELETE FROM events WHERE project=ANY($1)")
+            .bind(&empty_proj_ids)
+            .execute(&mut *tx)
+            .await?;
+        query("DELETE FROM members WHERE project=ANY($1)")
+            .bind(&empty_proj_ids)
+            .execute(&mut *tx)
+            .await?;
+        query("DELETE FROM task_changes WHERE project=ANY($1)")
+            .bind(&empty_proj_ids)
+            .execute(&mut *tx)
+            .await?;
+        query("DELETE FROM project_clocks WHERE project=ANY($1)")
+            .bind(&empty_proj_ids)
+            .execute(&mut *tx)
+            .await?;
+        query("DELETE FROM push_wakes WHERE root=ANY($1)")
+            .bind(&empty_proj_ids)
+            .execute(&mut *tx)
+            .await?;
+        purged_projects = query("DELETE FROM projects WHERE id=ANY($1)")
+            .bind(&empty_proj_ids)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    }
     tx.commit().await?;
+    for row in blobs {
+        if let Some(sk) = row.get::<Option<String>, _>("storage_key") {
+            let _ = app.blobs.delete(&sk).await;
+        }
+        if let Some(tk) = row.get::<Option<String>, _>("thumb_key") {
+            let _ = app.blobs.delete(&tk).await;
+        }
+    }
     for (_, root) in owned_projects {
         let _ = app.updates.send(root);
     }

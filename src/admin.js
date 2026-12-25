@@ -223,10 +223,16 @@ function scheduleSessionTimers() {
     ext.className = "secondary";
     ext.textContent = t("extend_session");
     ext.onclick = async () => {
-      const r = await request("/manage", { action: "renew_session" });
-      token = r.token;
-      scheduleSessionTimers();
-      el("#alert").textContent = t("session_extended");
+      ext.disabled = true;
+      try {
+        const r = await request("/manage", { action: "renew_session" });
+        token = r.token;
+        scheduleSessionTimers();
+        el("#alert").textContent = t("session_extended");
+      } catch (e) {
+        ext.disabled = false;
+        throw e;
+      }
     };
     box.append(sp, ext);
   }, 780000);
@@ -236,7 +242,7 @@ function scheduleSessionTimers() {
 function renderQrSvg(qr) {
   if (!qr || !qr.rows || !qr.size) return null;
   const ns = "http://www.w3.org/2000/svg";
-  const quiet = 2;
+  const quiet = 4;
   const dim = qr.size + quiet * 2;
   const svg = document.createElementNS(ns, "svg");
   svg.setAttribute("viewBox", `0 0 ${dim} ${dim}`);
@@ -338,7 +344,7 @@ async function request(path, body) {
   if (response.status === 401 && token) location.reload();
   if (!response.ok) {
     let detail = "";
-    try { const j = await response.json(); detail = j.code ? " · " + j.code + (j.slug ? " (" + j.slug + ")" : "") : ""; } catch {}
+    try { const j = await response.json(); detail = j.code ? " · " + j.code + (j.error ? " (" + j.error + ")" : "") : ""; } catch {}
     throw Error("HTTP " + response.status + detail);
   }
   return response.json();
@@ -415,8 +421,8 @@ function renderPanel() {
   tabsEl.replaceChildren();
   const defs = [
     ["status", t("tab_status")],
-    ["users", t("tab_users") + " (" + pg.totalUsers + ")"],
-    ["devices", t("tab_devices") + " (" + pg.totalDevices + ")"],
+    ["users", t("tab_users") + " (" + lastData.status.totalUsers + ")"],
+    ["devices", t("tab_devices") + " (" + lastData.status.totalDevices + ")"],
     ["settings", t("tab_settings")],
     ["log", t("tab_log")]
   ];
