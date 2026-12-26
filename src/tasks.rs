@@ -594,6 +594,10 @@ pub async fn delete_project(State(app): State<App>, Path(id): Path<Uuid>, h: Hea
         return Err(denied());
     }
     let mut tx = app.pool.begin().await?;
+    query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(a.uid)
+        .execute(&mut *tx)
+        .await?;
     let row = query(
         "SELECT owner_id,name,root FROM projects WHERE id=$1 AND deleted_at IS NULL FOR UPDATE",
     )
@@ -1682,7 +1686,7 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         } else {
             query(
                 "UPDATE tasks SET project=$2,parent=$3,body=$4,rev=rev+1,updated=now(),\
-                 due_day=$5::date,done=$6,deleted_at=CASE WHEN $7 THEN COALESCE(deleted_at,now()) ELSE NULL END,sort_order=$8,tags=$9 WHERE id=$1",
+                 due_day=$5::date,done=$6,deleted_at=CASE WHEN $7 THEN COALESCE(deleted_at,clock_timestamp()) ELSE NULL END,sort_order=$8,tags=$9 WHERE id=$1",
             )
             .bind(id)
             .bind(project)
@@ -1741,12 +1745,12 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                     if trashed_now {
                         let ts = chrono::Utc::now().to_rfc3339();
                         query(
-                            "UPDATE tasks SET deleted_at=COALESCE(deleted_at,now()), \
+                            "UPDATE tasks SET deleted_at=(SELECT deleted_at FROM tasks WHERE id=$3), \
                              body=jsonb_set(jsonb_set(body,'{deleted}','true'::jsonb),'{deletedAt}',to_jsonb($2::text)), \
                              rev=rev+1, updated=now() WHERE id=ANY($1) AND deleted_at IS NULL",
                         )
                         .bind(&desc_ids)
-                        .bind(&ts)
+                        .bind(&ts).bind(id)
                         .execute(&mut *tx)
                         .await?;
                     }
@@ -2049,7 +2053,9 @@ pub async fn purge_trash_item(
     {
         let _ = app.updates.send(root);
     }
-    Ok(Json(json!({"purged": removed,"removedIds":removed_ids})))
+    Ok(Json(
+        json!({"purged": removed,"removedIds":removed_ids,"removedProjects":[]}),
+    ))
 }
 
 /// Permanently purge all trashed tasks belonging to projects owned by the caller.

@@ -567,6 +567,13 @@ fn full_server_contracts() {
         None,
     );
     assert_eq!(shared["tasks"][0], baseline);
+    assert!(
+        shared["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["action"] == "invite" && e["project"] == project && e["task"].is_null())
+    );
 
     // Watch long-poll + concurrent field merge + conflict
     let watch_client = Client::new(public.clone(), panel.clone());
@@ -1051,6 +1058,15 @@ fn full_server_contracts() {
         .unwrap()
         .to_owned();
     client.call(
+        "POST",
+        "/api/v1/tasks",
+        Some(&json!({"title":"Other copy","project":project,"images":[{"uploadId":img_id}]})),
+        &move_tok,
+        200,
+        false,
+        None,
+    );
+    client.call(
         "PATCH",
         &format!("/api/v1/tasks/{}", monthly["id"].as_str().unwrap()),
         Some(&json!({"images": [{"uploadId": img_id}]})),
@@ -1078,6 +1094,29 @@ fn full_server_contracts() {
         None,
     );
     assert_eq!(sub_moved["project"], proj2);
+    let moved = client.call(
+        "GET",
+        &format!("/api/v1/tasks/{}", monthly["id"].as_str().unwrap()),
+        None,
+        &move_tok,
+        200,
+        false,
+        None,
+    );
+    let relocated = moved["images"][0]["uploadId"].as_str().unwrap();
+    assert_ne!(relocated, img_id);
+    assert_eq!(
+        client
+            .media("GET", &format!("images/{relocated}"), &alice, None)
+            .0,
+        200
+    );
+    assert_eq!(
+        client
+            .media("GET", &format!("images/{img_id}"), &bob, None)
+            .0,
+        200
+    );
     assert_eq!(
         client
             .media("GET", &format!("images/{img_id}"), &alice, None)
@@ -1130,6 +1169,18 @@ fn full_server_contracts() {
             .iter()
             .any(|p| p["id"] == arch_proj)
     );
+    // A project restore must not bring back tasks trashed independently.
+    let prior = client.call(
+        "POST",
+        "/api/v1/tasks",
+        Some(&json!({"title":"Previously trashed","project":arch_proj})),
+        &move_tok,
+        200,
+        false,
+        None,
+    );
+    let prior_path = format!("/api/v1/tasks/{}", prior["id"].as_str().unwrap());
+    client.call("DELETE", &prior_path, None, &move_tok, 200, false, None);
     // Delete & restore project (plus its tasks) via server API
     let del_task_id = client.call(
         "POST",
@@ -1203,7 +1254,96 @@ fn full_server_contracts() {
         None,
     );
     assert_eq!(restored_inner["deleted"], false);
+    assert_eq!(
+        client.call("GET", &prior_path, None, &move_tok, 200, false, None)["deleted"],
+        true
+    );
+    let imported_id = Uuid::new_v4();
+    let imported = json!({"id":imported_id,"title":"Completed import","icsUid":"import-a","project":arch_proj,"done":true,"completedAt":"2020-05-01T10:00:00Z","day":"2020-05-01","daily":true,"repeat":"daily"});
+    let historical = client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"only":imported_id,"changes":[{"mutation":Uuid::new_v4(),"body":imported}]})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    let item = &historical["tasks"][0];
+    assert!(item["successor"].is_null());
+    assert!(
+        item["completedAt"]
+            .as_str()
+            .unwrap()
+            .starts_with("2020-05-01T10:00:00")
+    );
+    let ack = client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes":[],"ackOnly":true})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(ack["tasks"], json!([]));
 
+    // More than 100 children must be copied.
+    let series = Uuid::new_v4();
+    let mut group = vec![
+        json!({"mutation":Uuid::new_v4(),"body":{"id":series,"title":"Large series","project":project,"daily":true,"repeat":"daily","day":"2040-01-02","done":false}}),
+    ];
+    for n in 0..101 {
+        group.push(json!({"mutation":Uuid::new_v4(),"body":{"id":Uuid::new_v4(),"title":format!("Part {n}"),"project":project,"parent":series}}));
+    }
+    let before = client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes":group,"only":series})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    let base = &before["tasks"][0];
+    let mut edit = base.clone();
+    edit["done"] = json!(true);
+    let repeated = client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes":[{"mutation":Uuid::new_v4(),"base":base,"body":edit}]})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    let all = repeated["tasks"].as_array().unwrap();
+    let next = &all.iter().find(|t| t["id"] == series.to_string()).unwrap()["successor"];
+    assert!(next.is_string());
+    assert_eq!(all.iter().filter(|t| t["parent"] == *next).count(), 101);
+    let mut after = 0;
+    let mut seen = 0;
+    loop {
+        let batch = client.call(
+            "POST",
+            "/api/v1/sync",
+            Some(&json!({"changes":[],"afterEvent":after,"ackOnly":true})),
+            &bob,
+            200,
+            false,
+            None,
+        );
+        for event in batch["events"].as_array().unwrap() {
+            let seq = event["id"].as_i64().unwrap();
+            assert!(seq > after);
+            after = seq;
+            seen += 1;
+        }
+        if batch["moreEvents"] != true {
+            break;
+        }
+    }
+    assert!(seen >= 103);
     // Load & webhook failure recovery check: sync 1200 tasks in batches + verify delta + dead webhook
     let dead_port = free_addr();
     let dead_wh = client.call(
@@ -1385,6 +1525,7 @@ fn full_server_contracts() {
         None,
     );
     assert_eq!(purged_one["purged"], 1);
+    assert_eq!(purged_one["removedIds"], json!([trash_single]));
     let purged_rest = client.call(
         "POST",
         "/api/v1/trash/purge",
@@ -1395,6 +1536,12 @@ fn full_server_contracts() {
         None,
     );
     assert!(purged_rest["purged"].as_u64().unwrap() >= 1);
+    assert!(
+        purged_rest["removedIds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(trash_bulk))
+    );
     let api_prefs_patched = client.call(
         "PATCH",
         "/api/v1/preferences",

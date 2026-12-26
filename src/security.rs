@@ -679,16 +679,20 @@ pub async fn purge_expired_trash(app: &App) -> Result<u64> {
             .await?
             .rows_affected();
     }
-    // Clean up orphaned images whose project was deleted or unreferenced for > 24h after trash purge.
-    blobs.extend(
-        query(
-            "DELETE FROM images i WHERE i.created < now() - interval '24 hours' \
-             AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.body->'images' @> jsonb_build_array(jsonb_build_object('uploadId',i.id))) \
-             RETURNING storage_key, thumb_key",
-        )
-        .fetch_all(&mut *tx)
-        .await?,
-    );
+    // Writers lock uploads FOR SHARE. Re-check references in a fresh statement
+    // after locking candidates, including references committed while we waited.
+    let orphans:Vec<Uuid>=query_scalar(
+        "SELECT id FROM images i WHERE i.created < now() - interval '24 hours'
+         AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.body->'images' @> jsonb_build_array(jsonb_build_object('uploadId',i.id)))
+         ORDER BY i.created,i.id LIMIT 500 FOR UPDATE SKIP LOCKED"
+    ).fetch_all(&mut *tx).await?;
+    if !orphans.is_empty() {
+        blobs.extend(query(
+            "DELETE FROM images i WHERE id=ANY($1)
+             AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.body->'images' @> jsonb_build_array(jsonb_build_object('uploadId',i.id)))
+             RETURNING storage_key, thumb_key"
+        ).bind(orphans).fetch_all(&mut *tx).await?);
+    }
     tx.commit().await?;
     for root in roots {
         let _ = app.updates.send(root);
