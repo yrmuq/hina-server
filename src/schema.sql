@@ -256,3 +256,43 @@ ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS last_error text;
 ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS project uuid;
 ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS root uuid;
 CREATE INDEX IF NOT EXISTS webhook_deliveries_due ON webhook_deliveries(next_due);
+
+-- A missing manifest marks an older series whose generated children cannot be identified safely.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS generated_children uuid[];
+ALTER TABLE events ADD COLUMN IF NOT EXISTS recipient uuid REFERENCES accounts ON DELETE CASCADE;
+
+CREATE OR REPLACE FUNCTION hina_task_consistency() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE v bigint;
+BEGIN
+ IF OLD.parent IS NOT NULL AND NEW.parent IS NULL AND NEW.body->>'parent' IS NOT NULL THEN
+   NEW.body := NEW.body - 'parent';
+   NEW.rev := OLD.rev + 1;
+   NEW.updated := now();
+   INSERT INTO project_clocks VALUES(NEW.project,1) ON CONFLICT(project)
+     DO UPDATE SET version=project_clocks.version+1 RETURNING version INTO v;
+   INSERT INTO task_changes VALUES(NEW.project,NEW.id,v) ON CONFLICT(project,task)
+     DO UPDATE SET version=excluded.version;
+ END IF;
+ NEW.body := jsonb_set(NEW.body,'{rev}',to_jsonb(NEW.rev));
+ RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER hina_task_consistency BEFORE UPDATE ON tasks
+ FOR EACH ROW EXECUTE FUNCTION hina_task_consistency();
+-- Repair links left behind by earlier purges and advertise repairs to existing clients.
+WITH repaired AS (
+ UPDATE tasks SET body=CASE WHEN parent IS NULL THEN body-'parent' ELSE body END,
+   rev=rev+1, updated=now()
+ WHERE (parent IS NULL AND body->>'parent' IS NOT NULL)
+    OR body->>'rev' IS DISTINCT FROM rev::text
+ RETURNING id,project
+), clocks AS (
+ INSERT INTO project_clocks SELECT DISTINCT project,1 FROM repaired
+ ON CONFLICT(project) DO UPDATE SET version=project_clocks.version+1 RETURNING project,version
+)
+INSERT INTO task_changes SELECT r.project,r.id,c.version FROM repaired r JOIN clocks c USING(project)
+ ON CONFLICT(project,task) DO UPDATE SET version=excluded.version;
+
+CREATE TABLE IF NOT EXISTS blob_cleanup(object_key text PRIMARY KEY);
+CREATE INDEX IF NOT EXISTS image_references ON tasks USING gin((body->'images') jsonb_path_ops);
+CREATE INDEX IF NOT EXISTS image_storage ON images(storage_key);
+CREATE INDEX IF NOT EXISTS image_thumbnails ON images(thumb_key);

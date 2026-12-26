@@ -47,3 +47,9 @@ Keep only the change data needed for synchronization and bounded receipts. No us
 ```
 
 A batch returns one result per command. Distinguish applied, duplicate, conflict, dependency blocked, forbidden and invalid. A rejected unauthorized result contains no entity payload. A local-only profile uses the same local transaction and projections with transport disabled. To attach it to a server, stage a reviewed import with stable IDs, verify counts and attachment hashes and keep the original until confirmation. Never bind an existing profile silently to a different server.
+
+## Optional native sync fields
+
+Send `page: 0` to opt in to pages of 80 total tasks and removals. Repeat the request with the same mutation IDs and increment the offset by 80 while `moreTasks` is true. Discard partial snapshots if project versions change. Use `ackOnly: true` only for intermediate writes, then reconcile with a snapshot. Send `includeTrash: true` for the separate owner-only `trashedProjects` list. Purge replies include `removedIds` and `removedProjects`.
+
+After initial sync send `afterEvent` with the last processed event ID. Advance to the largest returned ID while `moreEvents` is true. Invite events have a recipient and no task. Explicit clears use a null parent, empty zone and empty reminders array.

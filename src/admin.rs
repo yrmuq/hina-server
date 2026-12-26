@@ -190,10 +190,10 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
             tx.commit().await?;
             for row in blobs {
                 if let Some(sk) = row.get::<Option<String>, _>("storage_key") {
-                    let _ = app.blobs.delete(&sk).await;
+                    media::delete_unreferenced(&app, &sk).await;
                 }
                 if let Some(tk) = row.get::<Option<String>, _>("thumb_key") {
-                    let _ = app.blobs.delete(&tk).await;
+                    media::delete_unreferenced(&app, &tk).await;
                 }
             }
         }

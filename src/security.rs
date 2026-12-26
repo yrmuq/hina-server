@@ -618,25 +618,35 @@ pub async fn purge_expired_trash(app: &App) -> Result<u64> {
             .filter(|&d| (1..=3650).contains(&d))
             .unwrap_or(30);
     let mut tx = app.pool.begin().await?;
-    let deleted_tasks = query(
-        "DELETE FROM tasks WHERE deleted_at IS NOT NULL AND deleted_at < now() - make_interval(days => $1)",
-    )
-    .bind(days as i32)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    let proj_ids: Vec<Uuid> = query_scalar(
-        "SELECT p.id FROM projects p WHERE p.deleted_at IS NOT NULL \
+    let expired=query("DELETE FROM tasks WHERE deleted_at < now() - make_interval(days => $1) RETURNING project,id").bind(days as i32).fetch_all(&mut *tx).await?;
+    let deleted_tasks = expired.len() as u64;
+    let mut writes = delta::Writes::default();
+    let mut projects = Vec::new();
+    for row in expired {
+        let project = row.get("project");
+        projects.push(project);
+        writes.record(project, row.get("id"));
+    }
+    writes.commit(&mut tx).await?;
+    let roots: Vec<Uuid> = query_scalar("SELECT DISTINCT root FROM projects WHERE id=ANY($1)")
+        .bind(&projects)
+        .fetch_all(&mut *tx)
+        .await?;
+    let mut blobs = Vec::new();
+    let mut deleted_projects = 0u64;
+    loop {
+        let proj_ids: Vec<Uuid> = query_scalar(
+            "SELECT p.id FROM projects p WHERE p.deleted_at IS NOT NULL \
          AND p.deleted_at < now() - make_interval(days => $1) \
          AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.project=p.id) \
          AND NOT EXISTS(SELECT 1 FROM projects c WHERE c.parent=p.id)",
-    )
-    .bind(days as i32)
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut blobs = Vec::new();
-    let mut deleted_projects = 0u64;
-    if !proj_ids.is_empty() {
+        )
+        .bind(days as i32)
+        .fetch_all(&mut *tx)
+        .await?;
+        if proj_ids.is_empty() {
+            break;
+        }
         blobs.extend(
             query("DELETE FROM images WHERE project=ANY($1) RETURNING storage_key, thumb_key")
                 .bind(&proj_ids)
@@ -663,7 +673,7 @@ pub async fn purge_expired_trash(app: &App) -> Result<u64> {
             .bind(&proj_ids)
             .execute(&mut *tx)
             .await?;
-        deleted_projects = query("DELETE FROM projects WHERE id=ANY($1)")
+        deleted_projects += query("DELETE FROM projects WHERE id=ANY($1)")
             .bind(&proj_ids)
             .execute(&mut *tx)
             .await?
@@ -673,19 +683,28 @@ pub async fn purge_expired_trash(app: &App) -> Result<u64> {
     blobs.extend(
         query(
             "DELETE FROM images i WHERE i.created < now() - interval '24 hours' \
-             AND NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=i.project) \
+             AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.body->'images' @> jsonb_build_array(jsonb_build_object('uploadId',i.id))) \
              RETURNING storage_key, thumb_key",
         )
         .fetch_all(&mut *tx)
         .await?,
     );
     tx.commit().await?;
+    for root in roots {
+        let _ = app.updates.send(root);
+    }
+    for key in query_scalar::<_, String>("SELECT object_key FROM blob_cleanup LIMIT 200")
+        .fetch_all(&app.pool)
+        .await?
+    {
+        media::delete_unreferenced(app, &key).await;
+    }
     for row in blobs {
         if let Some(sk) = row.get::<Option<String>, _>("storage_key") {
-            let _ = app.blobs.delete(&sk).await;
+            media::delete_unreferenced(&app, &sk).await;
         }
         if let Some(tk) = row.get::<Option<String>, _>("thumb_key") {
-            let _ = app.blobs.delete(&tk).await;
+            media::delete_unreferenced(&app, &tk).await;
         }
     }
     Ok(deleted_tasks + deleted_projects)

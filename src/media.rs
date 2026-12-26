@@ -585,3 +585,25 @@ pub async fn effective_user_quota(pool: &PgPool, uid: Uuid) -> Result<i64> {
         .filter(|&n| n > 0)
         .unwrap_or(512 * 1024 * 1024))
 }
+
+pub async fn delete_unreferenced(app: &App, key: &str) {
+    if let Ok(false) = query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM images WHERE storage_key=$1 OR thumb_key=$1)",
+    )
+    .bind(key)
+    .fetch_one(&app.pool)
+    .await
+    {
+        if app.blobs.delete(key).await.is_ok() {
+            let _ = query("DELETE FROM blob_cleanup WHERE object_key=$1")
+                .bind(key)
+                .execute(&app.pool)
+                .await;
+        } else {
+            let _ = query("INSERT INTO blob_cleanup VALUES($1) ON CONFLICT DO NOTHING")
+                .bind(key)
+                .execute(&app.pool)
+                .await;
+        }
+    }
+}

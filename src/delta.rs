@@ -26,6 +26,20 @@ pub async fn snapshot(
 ) -> Result<(Vec<V>, V, Vec<V>, bool)> {
     let versions:V=query_scalar("SELECT coalesce(jsonb_object_agg(id::text,coalesce(version,0)),'{}') FROM unnest($1::uuid[]) p(id) LEFT JOIN project_clocks ON project=id")
         .bind(ids).fetch_one(&mut **tx).await?;
+    if request["ackOnly"] == true {
+        return Ok((vec![], versions, vec![], true));
+    }
+    if let Some(key) = request.get("only") {
+        let tasks = query_scalar("SELECT body FROM tasks WHERE project=ANY($1) AND id=$2")
+            .bind(ids)
+            .bind(api::id(key)?)
+            .fetch_all(&mut **tx)
+            .await?;
+        return Ok((tasks, versions, vec![], false));
+    }
+    let page = request["page"].as_i64().filter(|n| *n >= 0);
+    let limit = page.map(|_| 80_i64);
+    let offset = page.unwrap_or(0);
     let previous = request["versions"].as_object();
     let delta = previous.is_some_and(|p| {
         p.len() == ids.len()
@@ -38,8 +52,8 @@ pub async fn snapshot(
     });
     if !delta {
         let tasks =
-            query_scalar("SELECT body FROM tasks WHERE project=ANY($1) ORDER BY updated DESC,id")
-                .bind(ids)
+            query_scalar("SELECT body FROM tasks WHERE project=ANY($1) ORDER BY updated DESC,id LIMIT $2 OFFSET $3")
+                .bind(ids).bind(limit).bind(offset)
                 .fetch_all(&mut **tx)
                 .await?;
         return Ok((tasks, versions, Vec::new(), false));
@@ -58,8 +72,8 @@ pub async fn snapshot(
         JOIN task_changes c ON c.project=v.key::uuid AND c.version>v.value::bigint
         WHERE c.project=ANY($1)
         UNION SELECT project,id FROM tasks WHERE id=ANY($3) AND project=ANY($1)
-        ) SELECT d.project,d.task,t.body FROM diff d LEFT JOIN tasks t ON t.id=d.task AND t.project=d.project ORDER BY t.updated DESC,d.task")
-        .bind(ids).bind(&request["versions"]).bind(changed).fetch_all(&mut **tx).await?;
+        ) SELECT d.project,d.task,t.body FROM diff d LEFT JOIN tasks t ON t.id=d.task AND t.project=d.project ORDER BY t.updated DESC,d.task,d.project LIMIT $4 OFFSET $5")
+        .bind(ids).bind(&request["versions"]).bind(changed).bind(limit).bind(offset).fetch_all(&mut **tx).await?;
     for row in rows {
         if let Some(task) = row.get::<Option<V>, _>("body") {
             tasks.push(task)

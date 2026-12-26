@@ -63,8 +63,9 @@ pub async fn fetch_projects(tx: &mut security::Tx<'_>, a: &Auth) -> Result<Vec<V
 
 pub async fn fetch_preferences(tx: &mut security::Tx<'_>, uid: Uuid) -> Result<V> {
     let row = query(
-        "SELECT inbox_project, date_project, default_reminder_time, sort_mode, extra, rev \
-         FROM user_preferences WHERE actor=$1",
+        "WITH writable AS (SELECT id FROM projects p WHERE deleted_at IS NULL AND (owner_id=$1 OR EXISTS(SELECT 1 FROM members m WHERE m.actor=$1 AND m.project=p.root AND m.role<>'viewer'))) SELECT CASE WHEN inbox_project IN (SELECT id FROM writable) THEN inbox_project ELSE (SELECT id FROM projects WHERE owner_id=$1 AND name='inbox' AND deleted_at IS NULL LIMIT 1) END inbox_project,
+         CASE WHEN date_project IN (SELECT id FROM writable) THEN date_project ELSE (SELECT id FROM projects WHERE owner_id=$1 AND name='date' AND deleted_at IS NULL LIMIT 1) END date_project,
+         default_reminder_time, sort_mode, extra, rev FROM user_preferences WHERE actor=$1",
     )
     .bind(uid)
     .fetch_optional(&mut **tx)
@@ -131,7 +132,14 @@ pub async fn patch_preferences(State(app): State<App>, h: HeaderMap, Json(v): Js
         return Err(denied());
     }
     let mut tx = app.pool.begin().await?;
+    query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(a.uid)
+        .execute(&mut *tx)
+        .await?;
     let current = fetch_preferences(&mut tx, a.uid).await?;
+    if v.get("rev").is_some_and(|r| *r != current["rev"]) {
+        return Err(conflict("preferences_changed"));
+    }
 
     let check_bound = |val: &V| -> Result<Option<Uuid>> {
         if val.is_null() {
@@ -154,10 +162,13 @@ pub async fn patch_preferences(State(app): State<App>, h: HeaderMap, Json(v): Js
             .as_str()
             .and_then(|s| Uuid::parse_str(s).ok())
     };
+    if inbox_project.is_some() && inbox_project == date_project {
+        return Err(invalid());
+    }
     for pid in [inbox_project, date_project].into_iter().flatten() {
         let ok: bool = query_scalar(
             "SELECT EXISTS(SELECT 1 FROM projects p WHERE p.id=$1 AND p.deleted_at IS NULL \
-             AND (p.owner_id=$2 OR EXISTS(SELECT 1 FROM members m WHERE m.actor=$2 AND m.project=p.root)))",
+             AND (p.owner_id=$2 OR EXISTS(SELECT 1 FROM members m WHERE m.actor=$2 AND m.project=p.root AND m.role<>'viewer')))",
         )
         .bind(pid)
         .bind(a.uid)
@@ -318,6 +329,12 @@ pub async fn create_or_share_project(app: &App, a: &Auth, v: &V) -> Reply {
             )
             .await?;
         }
+        query("INSERT INTO events(project,actor,recipient,action) VALUES($1,$2,$3,'invite')")
+            .bind(root)
+            .bind(a.uid)
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
         push::enqueue(&mut tx, &[root], a.family, Some("invite")).await?;
         tx.commit().await?;
         let _ = app.updates.send(root);
@@ -601,14 +618,17 @@ pub async fn delete_project(State(app): State<App>, Path(id): Path<Uuid>, h: Hea
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
-    query("UPDATE projects SET deleted_at=now(), updated_at=now() WHERE id=ANY($1)")
+    if query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM user_preferences WHERE actor=$1 AND (inbox_project=ANY($2) OR date_project=ANY($2)))").bind(a.uid).bind(&sub_ids).fetch_one(&mut *tx).await? {
+        return Err(conflict("bound_project"));
+    }
+    query("UPDATE projects SET deleted_at=now(), updated_at=now() WHERE id=ANY($1) AND deleted_at IS NULL")
         .bind(&sub_ids)
         .execute(&mut *tx)
         .await?;
     let trashed_rows = query(
         "UPDATE tasks SET deleted_at=COALESCE(deleted_at,now()), \
          body=jsonb_set(jsonb_set(body,'{deleted}','true'::jsonb,true),'{deletedAt}',to_jsonb(now()::text),true), rev=rev+1, updated=now() \
-         WHERE project=ANY($1) RETURNING project, id",
+         WHERE project=ANY($1) AND deleted_at IS NULL RETURNING project, id",
     )
     .bind(&sub_ids)
     .fetch_all(&mut *tx)
@@ -653,6 +673,7 @@ pub async fn restore_project(State(app): State<App>, Path(id): Path<Uuid>, h: He
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
+    let sub_ids: Vec<Uuid> = query_scalar("SELECT id FROM projects WHERE id=ANY($1) AND deleted_at=(SELECT deleted_at FROM projects WHERE id=$2)").bind(sub_ids).bind(id).fetch_all(&mut *tx).await?;
     let mut active_root = root;
     if let Some(pid) = parent {
         let par_deleted: bool =
@@ -674,18 +695,18 @@ pub async fn restore_project(State(app): State<App>, Path(id): Path<Uuid>, h: He
             active_root = id;
         }
     }
+
+    let restored_rows = query(
+        "UPDATE tasks SET deleted_at=NULL, \
+         body=jsonb_set(body,'{deleted}','false'::jsonb,true) - 'deletedAt', rev=rev+1, updated=now() \
+         WHERE project=ANY($1) AND deleted_at=(SELECT deleted_at FROM projects WHERE id=$2) RETURNING project, id",
+    )
+    .bind(&sub_ids).bind(id)
+    .fetch_all(&mut *tx).await?;
     query("UPDATE projects SET deleted_at=NULL, updated_at=now() WHERE id=ANY($1)")
         .bind(&sub_ids)
         .execute(&mut *tx)
         .await?;
-    let restored_rows = query(
-        "UPDATE tasks SET deleted_at=NULL, \
-         body=jsonb_set(body,'{deleted}','false'::jsonb,true) - 'deletedAt', rev=rev+1, updated=now() \
-         WHERE project=ANY($1) RETURNING project, id",
-    )
-    .bind(&sub_ids)
-    .fetch_all(&mut *tx)
-    .await?;
     let mut writes = delta::Writes::default();
     for r in restored_rows {
         writes.record(r.get("project"), r.get("id"));
@@ -1155,8 +1176,67 @@ async fn fetch_descendants(
         .collect())
 }
 
+// A repeated task may still need the same bytes in the original project.
+async fn relocate_images(
+    tx: &mut security::Tx<'_>,
+    task: Uuid,
+    from: Uuid,
+    to: Uuid,
+    body: &mut V,
+) -> Result<bool> {
+    let Some(images) = body["images"].as_array_mut() else {
+        return Ok(false);
+    };
+    let mut mapped = HashMap::new();
+    for image in images {
+        let Some(value) = image.get("uploadId") else {
+            continue;
+        };
+        let id = api::id(value)?;
+        if let Some(other) = mapped.get(&id) {
+            image["uploadId"] = json!(other);
+            continue;
+        }
+        let source: Uuid = query_scalar("SELECT project FROM images WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+        if source == to {
+            continue;
+        }
+        if source != from {
+            return Err(denied());
+        }
+        let shared: bool = query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id<>$1 AND body->'images' @> $2)",
+        )
+        .bind(task)
+        .bind(json!([{"uploadId":id}]))
+        .fetch_one(&mut **tx)
+        .await?;
+        if shared {
+            let new_id = Uuid::new_v4();
+            query("INSERT INTO images(id,actor,project,mime,content,storage_key,thumb_key,size_bytes,width,height,sha256) SELECT $2,actor,$3,mime,content,storage_key,thumb_key,size_bytes,width,height,sha256 FROM images WHERE id=$1").bind(id).bind(new_id).bind(to).execute(&mut **tx).await?;
+            image["uploadId"] = json!(new_id);
+            mapped.insert(id, new_id);
+        } else {
+            query("UPDATE images SET project=$2 WHERE id=$1")
+                .bind(id)
+                .bind(to)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    Ok(!mapped.is_empty())
+}
+
 pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
     let mut tx = app.pool.begin().await?;
+    if v["page"].is_number() {
+        query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await?;
+    }
     query("SELECT actor FROM members WHERE actor=$1 FOR SHARE")
         .bind(a.uid)
         .execute(&mut *tx)
@@ -1219,10 +1299,13 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
             }
             continue;
         }
-        let row = query("SELECT project,body,rev FROM tasks WHERE id=$1 FOR UPDATE")
+        let row = query("SELECT project,body,rev,deleted_at::text AS trash_stamp FROM tasks WHERE id=$1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
+        let trash_stamp = row
+            .as_ref()
+            .and_then(|r| r.get::<Option<String>, _>("trash_stamp"));
         let (old, rev) = if let Some(r) = row {
             if !allowed(r.get("project")) || !can_write_proj(r.get("project")) {
                 return Err(denied());
@@ -1384,6 +1467,9 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                 return Err(denied());
             }
         }
+        if moving_across {
+            relocate_images(&mut tx, id, api::id(&old["project"])?, project, &mut body).await?;
+        }
         if let Some(images) = body["images"].as_array() {
             let uploads = images
                 .iter()
@@ -1392,18 +1478,8 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                 .collect::<Result<std::collections::HashSet<_>>>()?;
             if !uploads.is_empty() {
                 let ids_vec: Vec<Uuid> = uploads.iter().copied().collect();
-                if moving_across {
-                    let old_proj = api::id(&old["project"])?;
-                    // Relocate authorized uploaded blobs with the task across projects.
-                    query("UPDATE images SET project=$2 WHERE id=ANY($1) AND project=$3")
-                        .bind(&ids_vec)
-                        .bind(project)
-                        .bind(old_proj)
-                        .execute(&mut *tx)
-                        .await?;
-                }
                 let count: i64 =
-                    query_scalar("SELECT count(*) FROM images WHERE id=ANY($1) AND project=$2")
+                    query_scalar("SELECT count(*) FROM (SELECT id FROM images WHERE id=ANY($1) AND project=$2 FOR SHARE) locked")
                         .bind(&ids_vec)
                         .bind(project)
                         .fetch_one(&mut *tx)
@@ -1427,8 +1503,17 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         if body["done"] == true && old["done"] != true {
             body["by"] = json!(a.uid);
             body["byName"] = json!(actor);
-            body["completedAt"] = json!(chrono::Utc::now().to_rfc3339());
-            if body["daily"] == true && body["deleted"] != true {
+            let imported = rev == 0 && edit["icsUid"].is_string();
+            let original_time = edit["completedAt"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .filter(|dt| *dt <= chrono::Utc::now());
+            body["completedAt"] = if imported {
+                json!(original_time.map(|t| t.to_rfc3339()))
+            } else {
+                json!(chrono::Utc::now().to_rfc3339())
+            };
+            if !imported && body["daily"] == true && body["deleted"] != true {
                 let next_date =
                     repeats::next_after_completion(&body, chrono::Utc::now().date_naive())
                         .map_err(|_| invalid())?;
@@ -1479,7 +1564,7 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                            SELECT t.id, t.parent, t.body, t.sort_order, t.tags, tree.depth + 1 FROM tasks t \
                            JOIN tree ON t.parent = tree.id \
                            WHERE t.project=$2 AND t.deleted_at IS NULL AND tree.depth < 64 \
-                         ) SELECT id, parent, body, sort_order, tags FROM tree ORDER BY depth LIMIT 100",
+                         ) SELECT id, parent, body, sort_order, tags FROM tree ORDER BY depth, id",
                     )
                     .bind(id)
                     .bind(project)
@@ -1532,6 +1617,12 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                         .await?;
                         writes.record(project, new_cid);
                     }
+                    id_map.remove(&id);
+                    query("UPDATE tasks SET generated_children=$2 WHERE id=$1")
+                        .bind(child)
+                        .bind(id_map.into_values().collect::<Vec<_>>())
+                        .execute(&mut *tx)
+                        .await?;
                 }
             }
         } else if body["done"] != true {
@@ -1634,28 +1725,16 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                         .bind(project)
                         .execute(&mut *tx)
                         .await?;
-                        // Move any uploaded images attached to cascaded descendant tasks.
-                        for (did, old_dp) in &descs {
-                            if let Ok(Some(dbody)) =
-                                query_scalar::<_, V>("SELECT body FROM tasks WHERE id=$1")
+                        let rows=query("SELECT id,body FROM tasks WHERE id=ANY($1) AND jsonb_array_length(coalesce(nullif(body->'images','null'::jsonb),'[]'))>0").bind(&desc_ids).fetch_all(&mut *tx).await?;
+                        for row in rows {
+                            let did = row.get("id");
+                            let mut doc = row.get("body");
+                            if relocate_images(&mut tx, did, desc_proj, project, &mut doc).await? {
+                                query("UPDATE tasks SET body=$2 WHERE id=$1")
                                     .bind(did)
-                                    .fetch_optional(&mut *tx)
-                                    .await
-                            {
-                                if let Some(imgs) = dbody["images"].as_array() {
-                                    let uids: Vec<Uuid> = imgs
-                                        .iter()
-                                        .filter_map(|i| api::id(&i["uploadId"]).ok())
-                                        .collect();
-                                    if !uids.is_empty() {
-                                        query("UPDATE images SET project=$2 WHERE id=ANY($1) AND project=$3")
-                                            .bind(&uids)
-                                            .bind(project)
-                                            .bind(old_dp)
-                                            .execute(&mut *tx)
-                                            .await?;
-                                    }
-                                }
+                                    .bind(doc)
+                                    .execute(&mut *tx)
+                                    .await?;
                             }
                         }
                     }
@@ -1675,9 +1754,9 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                         query(
                             "UPDATE tasks SET deleted_at=NULL, \
                              body=jsonb_set(body,'{deleted}','false'::jsonb) - 'deletedAt', \
-                             rev=rev+1, updated=now() WHERE id=ANY($1) AND deleted_at IS NOT NULL",
+                             rev=rev+1, updated=now() WHERE id=ANY($1) AND deleted_at=$2::text::timestamptz",
                         )
-                        .bind(&desc_ids)
+                        .bind(&desc_ids).bind(trash_stamp)
                         .execute(&mut *tx)
                         .await?;
                     }
@@ -1746,14 +1825,18 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         .fetch_one(&mut *tx)
         .await?;
     let (tasks, versions, removed, delta) = delta::snapshot(&mut tx, &ids, v).await?;
+    let after = v["afterEvent"].as_i64().filter(|p| *p >= 0);
     let events: Vec<V> = query_scalar(
-        "SELECT jsonb_build_object('id',seq,'actor',login,'task',task,'action',action,'project',project,'created',created) \
-         FROM events JOIN accounts ON actor=id WHERE project=ANY($1) AND actor!=$2 ORDER BY seq DESC LIMIT 50",
-    )
-    .bind(&ids)
-    .bind(a.uid)
-    .fetch_all(&mut *tx)
-    .await?;
+        "SELECT jsonb_build_object('id',seq,'actor',login,'task',task,'action',action,'project',project,'created',created)
+         FROM events JOIN accounts ON actor=id WHERE project=ANY($1) AND actor!=$2
+         AND (recipient IS NULL OR recipient=$2) AND ($3::bigint IS NULL OR seq>$3)
+         ORDER BY CASE WHEN $3 IS NOT NULL THEN seq END ASC,seq DESC LIMIT 100",
+    ).bind(&ids).bind(a.uid).bind(after).fetch_all(&mut *tx).await?;
+    let trash: Vec<V> = if a.kind == "native" && v["includeTrash"] == true {
+        query_scalar("SELECT jsonb_build_object('id',id,'name',name,'deleted',true,'owner',owner_id,'parent',parent,'root',root,'deletedAt',deleted_at) FROM projects WHERE owner_id=$1 AND deleted_at IS NOT NULL ORDER BY deleted_at DESC,id").bind(a.uid).fetch_all(&mut *tx).await?
+    } else {
+        vec![]
+    };
     let preferences = fetch_preferences(&mut tx, a.uid).await?;
     for (root_id, actions) in &root_actions {
         for act in actions {
@@ -1767,6 +1850,9 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
     Ok(Json(json!({
         "serverId": app.server_id,
         "protocolVersion": 2,
+        "trashedProjects":trash,
+        "moreTasks":v["page"].is_number() && tasks.len()+removed.len()==80,
+        "moreEvents":after.is_some() && events.len()==100,
         "projects": projects,
         "tasks": tasks,
         "events": events,
@@ -1811,7 +1897,7 @@ pub async fn undo_task(app: &App, a: &Auth, task_id: Uuid) -> Reply {
     let mut writes = delta::Writes::default();
     if let Some(succ_str) = body["successor"].as_str() {
         let succ_id = Uuid::parse_str(succ_str).map_err(|_| invalid())?;
-        if let Some(srow) = query("SELECT rev, done, (deleted_at IS NOT NULL) AS is_deleted FROM tasks WHERE id=$1 FOR UPDATE")
+        if let Some(srow) = query("SELECT rev, done, project,generated_children,(deleted_at IS NOT NULL) AS is_deleted FROM tasks WHERE id=$1 FOR UPDATE")
             .bind(succ_id)
             .fetch_optional(&mut *tx)
             .await?
@@ -1824,6 +1910,11 @@ pub async fn undo_task(app: &App, a: &Auth, task_id: Uuid) -> Reply {
             }
             let sdescs = fetch_descendants(&mut tx, succ_id, proj).await?;
             let sdesc_ids: Vec<Uuid> = sdescs.iter().map(|(d, _)| *d).collect();
+            let mut expected = srow.get::<Option<Vec<Uuid>>,_>("generated_children").ok_or_else(|| conflict("successor_modified"))?;
+            expected.sort_unstable();
+            let locked:Vec<Uuid>=query_scalar("SELECT id FROM tasks WHERE id=ANY($1) ORDER BY id FOR UPDATE").bind(&sdesc_ids).fetch_all(&mut *tx).await?;
+            let actual:Vec<Uuid>=query_scalar("SELECT id FROM tasks WHERE parent=$1 OR parent=ANY($2) ORDER BY id").bind(succ_id).bind(&sdesc_ids).fetch_all(&mut *tx).await?;
+            if srow.get::<Uuid,_>("project")!=proj || expected!=locked || expected!=actual {return Err(conflict("successor_modified"))}
             if !sdesc_ids.is_empty() {
                 let touched_any: bool = query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM tasks WHERE id=ANY($1) AND (rev>1 OR done OR deleted_at IS NOT NULL))",
@@ -1944,6 +2035,7 @@ pub async fn purge_trash_item(
     .fetch_all(&mut *tx)
     .await?;
     let removed = deleted_rows.len() as u64;
+    let removed_ids: Vec<Uuid> = deleted_rows.iter().map(|r| r.get("id")).collect();
     let mut writes = delta::Writes::default();
     for r in deleted_rows {
         writes.record(r.get("project"), r.get("id"));
@@ -1957,7 +2049,7 @@ pub async fn purge_trash_item(
     {
         let _ = app.updates.send(root);
     }
-    Ok(Json(json!({"purged": removed})))
+    Ok(Json(json!({"purged": removed,"removedIds":removed_ids})))
 }
 
 /// Permanently purge all trashed tasks belonging to projects owned by the caller.
@@ -1977,7 +2069,9 @@ pub async fn purge_all_trash(State(app): State<App>, h: HeaderMap) -> Reply {
             .filter(|(_, root)| a.allows_root(*root))
             .collect();
     if owned_projects.is_empty() {
-        return Ok(Json(json!({"purged": 0})));
+        return Ok(Json(
+            json!({"purged": 0,"removedIds":[],"removedProjects":[]}),
+        ));
     }
     let proj_ids: Vec<Uuid> = owned_projects.iter().map(|(id, _)| *id).collect();
     let deleted_rows = query(
@@ -1987,12 +2081,17 @@ pub async fn purge_all_trash(State(app): State<App>, h: HeaderMap) -> Reply {
     .fetch_all(&mut *tx)
     .await?;
     let purged_tasks = deleted_rows.len() as u64;
+    let removed_ids: Vec<Uuid> = deleted_rows.iter().map(|r| r.get("id")).collect();
     let mut writes = delta::Writes::default();
     for r in deleted_rows {
         writes.record(r.get("project"), r.get("id"));
     }
     writes.commit(&mut tx).await?;
-    let empty_proj_ids: Vec<Uuid> = query_scalar(
+    let mut blobs = Vec::new();
+    let mut purged_projects = 0u64;
+    let mut removed_projects = Vec::new();
+    loop {
+        let empty_proj_ids: Vec<Uuid> = query_scalar(
         "SELECT p.id FROM projects p WHERE p.id=ANY($1) AND p.owner_id=$2 AND p.deleted_at IS NOT NULL \
          AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.project=p.id) \
          AND NOT EXISTS(SELECT 1 FROM projects c WHERE c.parent=p.id)",
@@ -2001,13 +2100,16 @@ pub async fn purge_all_trash(State(app): State<App>, h: HeaderMap) -> Reply {
     .bind(a.uid)
     .fetch_all(&mut *tx)
     .await?;
-    let mut blobs = Vec::new();
-    let mut purged_projects = 0u64;
-    if !empty_proj_ids.is_empty() {
-        blobs = query("DELETE FROM images WHERE project=ANY($1) RETURNING storage_key, thumb_key")
-            .bind(&empty_proj_ids)
-            .fetch_all(&mut *tx)
-            .await?;
+        if empty_proj_ids.is_empty() {
+            break;
+        }
+        removed_projects.extend(empty_proj_ids.iter().copied());
+        blobs.extend(
+            query("DELETE FROM images WHERE project=ANY($1) RETURNING storage_key, thumb_key")
+                .bind(&empty_proj_ids)
+                .fetch_all(&mut *tx)
+                .await?,
+        );
         query("DELETE FROM events WHERE project=ANY($1)")
             .bind(&empty_proj_ids)
             .execute(&mut *tx)
@@ -2028,7 +2130,7 @@ pub async fn purge_all_trash(State(app): State<App>, h: HeaderMap) -> Reply {
             .bind(&empty_proj_ids)
             .execute(&mut *tx)
             .await?;
-        purged_projects = query("DELETE FROM projects WHERE id=ANY($1)")
+        purged_projects += query("DELETE FROM projects WHERE id=ANY($1)")
             .bind(&empty_proj_ids)
             .execute(&mut *tx)
             .await?
@@ -2037,16 +2139,18 @@ pub async fn purge_all_trash(State(app): State<App>, h: HeaderMap) -> Reply {
     tx.commit().await?;
     for row in blobs {
         if let Some(sk) = row.get::<Option<String>, _>("storage_key") {
-            let _ = app.blobs.delete(&sk).await;
+            media::delete_unreferenced(&app, &sk).await;
         }
         if let Some(tk) = row.get::<Option<String>, _>("thumb_key") {
-            let _ = app.blobs.delete(&tk).await;
+            media::delete_unreferenced(&app, &tk).await;
         }
     }
     for (_, root) in owned_projects {
         let _ = app.updates.send(root);
     }
-    Ok(Json(json!({"purged": purged_tasks + purged_projects})))
+    Ok(Json(
+        json!({"purged": purged_tasks + purged_projects,"removedIds":removed_ids,"removedProjects":removed_projects}),
+    ))
 }
 
 // A wake-up carries no task data. The subsequent pull rechecks authorization.
@@ -2060,7 +2164,7 @@ pub async fn watch(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> Re
     .fetch_all(&app.pool)
     .await?;
     let current: i64 = query_scalar(
-        "SELECT coalesce(max(seq),0) FROM events WHERE project IN (SELECT id FROM projects WHERE root=ANY($1))",
+        "SELECT coalesce(max(seq),0) FROM events WHERE project IN (SELECT id FROM projects WHERE root=ANY($1) AND deleted_at IS NULL)",
     )
     .bind(&roots)
     .fetch_one(&app.pool)

@@ -918,6 +918,28 @@ fn full_server_contracts() {
         None,
     );
     assert!(closed_again["successor"].is_string());
+    // A new untouched child is still user work, never part of the generated set.
+    let manual_child = client.call("POST", "/api/v1/tasks", Some(&json!({
+        "title":"New after repeat", "parent":closed_again["successor"], "project":monthly["project"]
+    })), &api_tok, 200, false, None);
+    client.call(
+        "POST",
+        &format!("/api/v1/tasks/{}/undo", monthly["id"].as_str().unwrap()),
+        Some(&json!({})),
+        &api_tok,
+        409,
+        false,
+        None,
+    );
+    client.call(
+        "GET",
+        &format!("/api/v1/tasks/{}", manual_child["id"].as_str().unwrap()),
+        None,
+        &api_tok,
+        200,
+        false,
+        None,
+    );
     // Editing the successor blocks undo with 409 conflict
     client.call(
         "PATCH",
@@ -1130,6 +1152,22 @@ fn full_server_contracts() {
         false,
         None,
     );
+    let owned_trash = client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes":[],"includeTrash":true})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    assert!(
+        owned_trash["trashedProjects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == arch_proj && p["deleted"] == true)
+    );
     let after_del_projs = client.call("GET", "/api/v1/projects", None, &alice, 200, false, None);
     assert!(
         after_del_projs["projects"]
@@ -1215,6 +1253,34 @@ fn full_server_contracts() {
                 .clone();
         }
     }
+    let mut previous_page = Vec::new();
+    for page in [0, 80] {
+        let reply = client.call(
+            "POST",
+            "/api/v1/sync",
+            Some(&json!({"changes":[],"page":page})),
+            &alice,
+            200,
+            false,
+            None,
+        );
+        assert_eq!(reply["moreTasks"], true);
+        assert_eq!(reply["versions"], last_versions);
+        let batch = reply["tasks"].as_array().unwrap();
+        assert_eq!(batch.len(), 80);
+        assert!(batch.iter().all(|t| !previous_page.contains(&t["id"])));
+        previous_page.extend(batch.iter().map(|t| t["id"].clone()));
+    }
+    let limited = client.call(
+        "GET",
+        "/api/v1/tasks?limit=3&offset=2&q=Load",
+        None,
+        &move_tok,
+        200,
+        false,
+        None,
+    );
+    assert_eq!(limited["tasks"].as_array().unwrap().len(), 3);
     let delta_noop = client.call(
         "POST",
         "/api/v1/sync",

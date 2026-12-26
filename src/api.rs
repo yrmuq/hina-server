@@ -233,103 +233,56 @@ async fn api_or_native(app: &App, h: &HeaderMap) -> Result<Auth> {
     }
 }
 
-fn filter_tasks_snapshot(snapshot: &V, q: &TaskQuery) -> Vec<V> {
-    let today = chrono::Utc::now().date_naive().to_string();
-    let tomorrow = (chrono::Utc::now().date_naive() + chrono::Days::new(1)).to_string();
-    let inbox_id = snapshot["preferences"]["inboxProject"]
-        .as_str()
-        .unwrap_or("");
-    let all = snapshot["tasks"]
+async fn list_filtered(app: &App, a: &Auth, q: &TaskQuery) -> Reply {
+    if q.project.is_none()
+        && q.tag.is_none()
+        && q.q.is_none()
+        && q.view.is_none()
+        && q.limit.is_none()
+        && q.offset.is_none()
+    {
+        return tasks::run(app, a, &json!({"changes":[]})).await;
+    }
+    let mut snap = tasks::run(app, a, &json!({"changes":[],"ackOnly":true}))
+        .await?
+        .0;
+    let ids = snap["projects"]
         .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let query_lc = q.q.as_deref().map(str::to_lowercase);
-    let tag_lc = q.tag.as_deref().map(str::to_lowercase);
-
-    let mut filtered: Vec<V> = all
+        .ok_or_else(invalid)?
         .iter()
-        .filter(|t| {
-            let deleted = t["deleted"] == true;
-            let done = t["done"] == true;
-            let day = t["day"].as_str().unwrap_or("");
-            if let Some(pid) = q.project {
-                if t["project"] != pid.to_string() {
-                    return false;
-                }
-            }
-            if let Some(view) = q.view.as_deref() {
-                match view {
-                    "trash" => {
-                        if !deleted {
-                            return false;
-                        }
-                    }
-                    "completed" => {
-                        if deleted || !done {
-                            return false;
-                        }
-                    }
-                    "inbox" => {
-                        if deleted || done || t["project"] != inbox_id {
-                            return false;
-                        }
-                    }
-                    "today" => {
-                        if deleted || done || day.is_empty() || day > today.as_str() {
-                            return false;
-                        }
-                    }
-                    "tomorrow" => {
-                        if deleted || done || day != tomorrow.as_str() {
-                            return false;
-                        }
-                    }
-                    "next" => {
-                        if deleted || done || day < tomorrow.as_str() {
-                            return false;
-                        }
-                    }
-                    "recurring" => {
-                        if deleted || done || t["daily"] != true {
-                            return false;
-                        }
-                    }
-                    _ => {
-                        if deleted {
-                            return false;
-                        }
-                    }
-                }
-            } else if deleted {
-                return false;
-            }
-            if let Some(ref needle) = query_lc {
-                let hay = format!(
-                    "{} {} {}",
-                    t["title"].as_str().unwrap_or(""),
-                    t["description"].as_str().unwrap_or(""),
-                    tasks::extract_tags(t).join(" ")
-                )
-                .to_lowercase();
-                if !hay.contains(needle) {
-                    return false;
-                }
-            }
-            if let Some(ref want_tag) = tag_lc {
-                let tags = tasks::extract_tags(t);
-                if !tags.iter().any(|x| x.to_lowercase() == *want_tag) {
-                    return false;
-                }
-            }
-            true
-        })
-        .cloned()
-        .collect();
-    let start = q.offset.unwrap_or(0).min(filtered.len());
-    let limit = q.limit.unwrap_or(200).clamp(1, 500);
-    filtered
-        .drain(start..(start + limit).min(filtered.len()))
-        .collect()
+        .map(|p| id(&p["id"]))
+        .collect::<Result<Vec<_>>>()?;
+    let today = chrono::Utc::now().date_naive();
+    let inbox = snap["preferences"]["inboxProject"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let sql=format!("SELECT body FROM tasks WHERE project=ANY($1) AND project IN ({})
+        AND ($3::uuid IS NULL OR project=$3)
+        AND (deleted_at IS NOT NULL)=($4='trash')
+        AND CASE $4 WHEN 'completed' THEN done WHEN 'inbox' THEN NOT done AND project=$5
+        WHEN 'today' THEN NOT done AND due_day <= $6::text::date
+        WHEN 'tomorrow' THEN NOT done AND due_day=$6::text::date+1
+        WHEN 'next' THEN NOT done AND due_day>$6::text::date
+        WHEN 'recurring' THEN NOT done AND body->>'daily'='true' ELSE true END
+        AND ($7::text IS NULL OR EXISTS (SELECT 1 FROM unnest(tags) t WHERE lower(t)=lower($7)))
+        AND ($8::text IS NULL OR strpos(lower(concat_ws(' ',body->>'title',body->>'description',array_to_string(tags,' '))),lower($8))>0)
+        ORDER BY updated DESC,id LIMIT $9 OFFSET $10",tasks::ACCESS.replace("$1","$2"));
+    let tasks: Vec<V> = query_scalar(sqlx_core::sql_str::AssertSqlSafe(sql))
+        .bind(ids)
+        .bind(a.uid)
+        .bind(q.project)
+        .bind(q.view.as_deref().unwrap_or(""))
+        .bind(inbox)
+        .bind(today.to_string())
+        .bind(&q.tag)
+        .bind(&q.q)
+        .bind(q.limit.unwrap_or(200).clamp(1, 500) as i64)
+        .bind(q.offset.unwrap_or(0).min(i64::MAX as usize) as i64)
+        .fetch_all(&app.pool)
+        .await?;
+    snap["tasks"] = V::Array(tasks);
+    snap["delta"] = json!(false);
+    Ok(Json(snap))
 }
 
 pub async fn list(State(app): State<App>, Query(q): Query<TaskQuery>, h: HeaderMap) -> Reply {
@@ -337,17 +290,7 @@ pub async fn list(State(app): State<App>, Query(q): Query<TaskQuery>, h: HeaderM
     if !a.can("tasks:read") {
         return Err(denied());
     }
-    let mut snap = tasks::run(&app, &a, &json!({"changes": []})).await?.0;
-    if q.project.is_some()
-        || q.tag.is_some()
-        || q.q.is_some()
-        || q.view.is_some()
-        || q.limit.is_some()
-        || q.offset.is_some()
-    {
-        snap["tasks"] = json!(filter_tasks_snapshot(&snap, &q));
-    }
-    Ok(Json(snap))
+    list_filtered(&app, &a, &q).await
 }
 
 pub async fn get_task(State(app): State<App>, Path(task_id): Path<Uuid>, h: HeaderMap) -> Reply {
@@ -355,7 +298,9 @@ pub async fn get_task(State(app): State<App>, Path(task_id): Path<Uuid>, h: Head
     if !a.can("tasks:read") {
         return Err(denied());
     }
-    let snap = tasks::run(&app, &a, &json!({"changes": []})).await?.0;
+    let snap = tasks::run(&app, &a, &json!({"changes": [],"only":task_id}))
+        .await?
+        .0;
     let found = snap["tasks"]
         .as_array()
         .and_then(|ts| ts.iter().find(|t| t["id"] == task_id.to_string()))
@@ -456,7 +401,7 @@ async fn add(app: &App, a: &Auth, mut body: V, key: Uuid) -> Reply {
     let r = tasks::run(
         app,
         a,
-        &json!({"changes": [{"mutation": key, "body": body}]}),
+        &json!({"only":key,"changes": [{"mutation": key, "body": body}]}),
     )
     .await?;
     Ok(Json(
@@ -486,7 +431,9 @@ async fn update_inner(app: &App, a: &Auth, task: Uuid, patch: &V, delete_only: b
     } else if !a.can("tasks:update") {
         return Err(denied());
     }
-    let current = tasks::run(app, a, &json!({"changes": []})).await?.0;
+    let current = tasks::run(app, a, &json!({"changes": [],"only":task}))
+        .await?
+        .0;
     let base = current["tasks"]
         .as_array()
         .and_then(|ts| ts.iter().find(|t| t["id"] == task.to_string()))
@@ -547,7 +494,7 @@ async fn update_inner(app: &App, a: &Auth, task: Uuid, patch: &V, delete_only: b
     let changed = tasks::run(
         app,
         a,
-        &json!({"changes": [{"mutation": Uuid::new_v4(), "base": base, "body": edit}]}),
+        &json!({"only":task,"changes": [{"mutation": Uuid::new_v4(), "base": base, "body": edit}]}),
     )
     .await?
     .0;
@@ -604,7 +551,9 @@ pub async fn add_comment(
     if text.is_empty() || text.len() > 4096 {
         return Err(invalid());
     }
-    let current = tasks::run(&app, &a, &json!({"changes": []})).await?.0;
+    let current = tasks::run(&app, &a, &json!({"changes": [],"only":task}))
+        .await?
+        .0;
     let base = current["tasks"]
         .as_array()
         .and_then(|ts| ts.iter().find(|t| t["id"] == task.to_string()))
@@ -616,7 +565,7 @@ pub async fn add_comment(
     let changed = tasks::run(
         &app,
         &a,
-        &json!({"changes": [{"mutation": Uuid::new_v4(), "base": base, "body": edit}]}),
+        &json!({"only":task,"changes": [{"mutation": Uuid::new_v4(), "base": base, "body": edit}]}),
     )
     .await?
     .0;
@@ -807,15 +756,7 @@ pub async fn mcp(
                         limit: args["limit"].as_u64().map(|n| n as usize),
                         offset: None,
                     };
-                    let mut snap = tasks::run(&app, &a, &json!({"changes": []})).await?.0;
-                    if q.project.is_some()
-                        || q.tag.is_some()
-                        || q.view.is_some()
-                        || q.limit.is_some()
-                    {
-                        snap["tasks"] = json!(filter_tasks_snapshot(&snap, &q));
-                    }
-                    snap
+                    list_filtered(&app, &a, &q).await?.0
                 }
                 "search_tasks" if a.can("tasks:read") => {
                     let q = TaskQuery {
@@ -828,12 +769,13 @@ pub async fn mcp(
                         limit: args["limit"].as_u64().map(|n| n as usize),
                         offset: None,
                     };
-                    let snap = tasks::run(&app, &a, &json!({"changes": []})).await?.0;
-                    json!({"tasks": filter_tasks_snapshot(&snap, &q)})
+                    json!({"tasks": list_filtered(&app,&a,&q).await?.0["tasks"]})
                 }
                 "get_task" if a.can("tasks:read") => {
                     let tid = id(&args["id"])?;
-                    let snap = tasks::run(&app, &a, &json!({"changes": []})).await?.0;
+                    let snap = tasks::run(&app, &a, &json!({"changes": [],"only":tid}))
+                        .await?
+                        .0;
                     snap["tasks"]
                         .as_array()
                         .and_then(|ts| ts.iter().find(|t| t["id"] == tid.to_string()))
@@ -919,7 +861,9 @@ pub async fn mcp(
                     if title.is_empty() || title.len() > 2000 {
                         return Err(invalid());
                     }
-                    let current = tasks::run(&app, &a, &json!({"changes": []})).await?.0;
+                    let current = tasks::run(&app, &a, &json!({"changes": [],"only":parent_tid}))
+                        .await?
+                        .0;
                     let parent_row = current["tasks"]
                         .as_array()
                         .and_then(|ts| ts.iter().find(|t| t["id"] == parent_tid.to_string()))
@@ -930,7 +874,7 @@ pub async fn mcp(
                     let r = tasks::run(
                         &app,
                         &a,
-                        &json!({"changes": [{"mutation": key, "body": child_body}]}),
+                        &json!({"only":key,"changes": [{"mutation": key, "body": child_body}]}),
                     )
                     .await?;
                     r.0["tasks"]
@@ -945,7 +889,9 @@ pub async fn mcp(
                     if text.is_empty() || text.len() > 4096 {
                         return Err(invalid());
                     }
-                    let current = tasks::run(&app, &a, &json!({"changes": []})).await?.0;
+                    let current = tasks::run(&app, &a, &json!({"only":tid,"changes": []}))
+                        .await?
+                        .0;
                     let base = current["tasks"]
                         .as_array()
                         .and_then(|ts| ts.iter().find(|t| t["id"] == tid.to_string()))
@@ -957,7 +903,7 @@ pub async fn mcp(
                     let changed = tasks::run(
                         &app,
                         &a,
-                        &json!({"changes": [{"mutation": Uuid::new_v4(), "base": base, "body": edit}]}),
+                        &json!({"only":tid,"changes": [{"mutation": Uuid::new_v4(), "base": base, "body": edit}]}),
                     )
                     .await?
                     .0;
@@ -994,7 +940,9 @@ pub async fn mcp(
                             }
                         }
                     }
-                    let current = tasks::run(&app, &a, &json!({"changes": []})).await?.0;
+                    let current = tasks::run(&app, &a, &json!({"only":tid,"changes": []}))
+                        .await?
+                        .0;
                     let base = current["tasks"]
                         .as_array()
                         .and_then(|ts| ts.iter().find(|t| t["id"] == tid.to_string()))
