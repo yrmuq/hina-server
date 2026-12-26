@@ -18,7 +18,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
  && chown -R 17840:17840 /data /run/hina
 LABEL org.opencontainers.image.source="https://github.com/yrmuq/hina-server" org.opencontainers.image.licenses="GPL-3.0"
 COPY --from=build /src/target/release/hina-server /src/target/release/hina-mcp /usr/local/bin/
-ENV HINA_DATA_DIR=/data
+ENV HINA_DATA_DIR=/data \
+    HINA_STORAGE_BACKEND=local \
+    HINA_PUBLISHED_BIND=127.0.0.1 \
+    HINA_PUBLIC=0.0.0.0:17840 \
+    HINA_PANEL=0.0.0.0:17841
 VOLUME ["/data"]
 USER 17840:17840
 ENTRYPOINT ["/usr/local/bin/hina-server"]

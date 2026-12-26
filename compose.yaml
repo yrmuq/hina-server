@@ -33,15 +33,13 @@ services:
     environment:
       HINA_KEY: ${HINA_KEY:?set a persistent 32 byte hex key}
       DATABASE_URL: postgresql://hina_app:${APP_PASSWORD}@db/hina
-      HINA_DATA_DIR: /data
       HINA_STORAGE_BACKEND: ${HINA_STORAGE_BACKEND:-local}
+      # Keep the proxy check in sync with the published host address.
       HINA_PUBLISHED_BIND: ${PUBLIC_BIND:-127.0.0.1}
       HINA_PUBLIC_HOST: ${HINA_PUBLIC_HOST:-}
       HINA_NTFY_ORIGIN: ${HINA_NTFY_ORIGIN:-}
       HINA_PROXY_KEY: ${HINA_PROXY_KEY:-}
       FCM_CONFIG_FILE: "${FCM_CONFIG_FILE:+/run/hina/firebase.json}"
-      HINA_PUBLIC: 0.0.0.0:17840
-      HINA_PANEL: 0.0.0.0:17841
 volumes:
   pg:
   data:

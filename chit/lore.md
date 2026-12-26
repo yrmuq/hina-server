@@ -7,6 +7,7 @@
 
 ## External Compatibility Constraints
 
+- Set container listener defaults in the image so Docker port forwarding works while native runs stay on loopback. Keep the published API address tied to the proxy check.
 - Trust client addresses only behind the explicitly configured proxy (`HINA_PUBLIC_HOST` + `HINA_PROXY_KEY`). Reject privileged database roles in proxy mode. Admin (`17841`) accepts LAN and domain `Host` values directly while keeping strict `Origin`/`Sec-Fetch-Site`/COOP/CORP checks, constant-time `X-Hina-Proxy` verification when present (with HSTS only on verified HTTPS), and escalating IP and TOTP-after-password lockouts in `login_limits.locked_until`.
 - Revoke a device family when a rotated refresh credential is reused. Keep event metadata separate from task content and credentials.
 - Allow non-expiring sessions (`expires IS NULL`) exclusively for integration tokens (`api`/`mcp`) when explicitly requested; native and admin sessions always expire.

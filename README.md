@@ -37,10 +37,13 @@ Hina Server is a self-hosted Rust and Axum backend for the offline-first persona
 | `DATABASE_URL` | PostgreSQL connection string (`hina_app` non-privileged role in proxy mode) |
 | `HINA_DATA_DIR` | Directory for local attachments and thumbnails (default `/data`) |
 | `HINA_STORAGE_BACKEND` | `local` (default) or `s3` |
-| `HINA_PUBLIC` / `HINA_PANEL` | Public API/MCP (`17840`) and Admin (`17841`) listen addresses |
+| `HINA_PUBLIC` / `HINA_PANEL` | API and admin listen addresses inside Docker (defaults `0.0.0.0:17840` and `0.0.0.0:17841`) |
+| `HINA_PUBLISHED_BIND` | Host address used for the API proxy check (default `127.0.0.1`). The bundled Compose file sets this from `PUBLIC_BIND`. |
 | `HINA_PUBLIC_HOST` / `HINA_PROXY_KEY` | Reverse-proxy host validation and shared proxy header secret |
 | `HINA_NTFY_ORIGIN` | Trusted HTTPS ntfy origin for UnifiedPush wake-ups |
 | `FCM_CONFIG_FILE` | Path to combined read-only `firebase.json` (`project_id`, `client_email`, `private_key`, `api_key`, `sender_id`, `app_id`, optional `dev_app_id`) for FCM wake-ups |
+
+The image supplies these storage and listener defaults. Set individual values under `environment` to override them. The bundled Compose file publishes both ports on localhost. If you change the API host address in a custom Compose file, update `HINA_PUBLISHED_BIND` to match and follow the [proxy setup](docs/proxy-ru.md). Keep the admin port private.
 
 </details>
 
