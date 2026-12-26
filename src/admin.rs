@@ -891,6 +891,7 @@ pub async fn manage(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> R
         "notifications": {
             "ntfyOrigin": app.push.origin,
             "firebaseConfigured": app.push.fcm.is_some(),
+            "firebaseEmail": app.push.fcm_email,
             "directSyncEnabled": true
         },
         "settings": {

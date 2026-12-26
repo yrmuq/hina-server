@@ -29,6 +29,7 @@ services:
       - "${ADMIN_BIND:-127.0.0.1}:${ADMIN_PORT:-17841}:17841"
     volumes:
       - data:/data
+      - "${FCM_CONFIG_FILE:-/dev/null}:/run/hina/firebase.json:ro"
     environment:
       HINA_KEY: ${HINA_KEY:?set a persistent 32 byte hex key}
       DATABASE_URL: postgresql://hina_app:${APP_PASSWORD}@db/hina
@@ -38,6 +39,7 @@ services:
       HINA_PUBLIC_HOST: ${HINA_PUBLIC_HOST:-}
       HINA_NTFY_ORIGIN: ${HINA_NTFY_ORIGIN:-}
       HINA_PROXY_KEY: ${HINA_PROXY_KEY:-}
+      FCM_CONFIG_FILE: "${FCM_CONFIG_FILE:+/run/hina/firebase.json}"
       HINA_PUBLIC: 0.0.0.0:17840
       HINA_PANEL: 0.0.0.0:17841
 volumes:

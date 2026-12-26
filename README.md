@@ -40,7 +40,7 @@ Hina Server is a self-hosted Rust and Axum backend for the offline-first persona
 | `HINA_PUBLIC` / `HINA_PANEL` | Public API/MCP (`17840`) and Admin (`17841`) listen addresses |
 | `HINA_PUBLIC_HOST` / `HINA_PROXY_KEY` | Reverse-proxy host validation and shared proxy header secret |
 | `HINA_NTFY_ORIGIN` | Trusted HTTPS ntfy origin for UnifiedPush wake-ups |
-| `HINA_FIREBASE_CREDENTIALS` | Path to Google service account JSON for FCM wake-ups |
+| `FCM_CONFIG_FILE` | Path to combined read-only `firebase.json` (`project_id`, `client_email`, `private_key`, `api_key`, `sender_id`, `app_id`, optional `dev_app_id`) for FCM wake-ups |
 
 </details>
 

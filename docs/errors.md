@@ -8,6 +8,7 @@
 | `HINA-DB02` | Unique constraint violation (duplicate login, project, or identifier) |
 | `HINA-NET01` | Blocked outbound URL (non-HTTPS, credentials in URL, or private/loopback/metadata IP via SSRF protection) |
 | `HINA-PUSH01` | Push wake delivery worker failed to claim or dispatch jobs from PostgreSQL |
+| `HINA-PUSH03` | Firebase is not configured or `FCM_CONFIG_FILE` is invalid (server continues without FCM) |
 | `HINA-RATE01` | Rate limit or concurrency capacity exceeded (`HTTP 429`) |
 | `HINA-REQ01` | Malformed request payload, invalid field format, or schema validation failure |
 | `HINA-REQ02` | Requested resource was not found |

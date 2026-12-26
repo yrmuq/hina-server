@@ -2,11 +2,76 @@ use super::*;
 use gcp_auth::{CustomServiceAccount, TokenProvider};
 use std::time::Duration;
 
+const ALLOWED_GOOGLE_TOKEN_URIS: [&str; 2] = [
+    "https://oauth2.googleapis.com/token",
+    "https://www.googleapis.com/oauth2/v4/token",
+];
+
 #[derive(Default)]
 pub struct Config {
     pub origin: Option<String>,
     pub fcm: Option<(CustomServiceAccount, V)>,
+    pub fcm_email: Option<String>,
 }
+
+fn non_empty_trimmed(val: Option<&V>) -> Option<String> {
+    val.and_then(V::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_firebase_config(raw: &str) -> Option<(CustomServiceAccount, String, V)> {
+    let document: V = serde_json::from_str(raw).ok()?;
+    let project = non_empty_trimmed(document.get("project_id"))?;
+    let client_email = non_empty_trimmed(document.get("client_email"))?;
+    let private_key = document.get("private_key").and_then(V::as_str)?;
+    let app_id = non_empty_trimmed(document.get("app_id"))?;
+    let dev_app_id = non_empty_trimmed(document.get("dev_app_id")).unwrap_or_default();
+    let api_key = non_empty_trimmed(document.get("api_key"))?;
+    let sender = non_empty_trimmed(
+        document
+            .get("sender_id")
+            .or_else(|| document.get("messaging_sender_id")),
+    )?;
+    let token_uri = match document.get("token_uri") {
+        None => "https://oauth2.googleapis.com/token".to_owned(),
+        Some(v) => v.as_str()?.trim().to_owned(),
+    };
+    let prefix = format!("1:{sender}:android:");
+    if !project
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        || !client_email.contains('@')
+        || !private_key.contains("BEGIN")
+        || !ALLOWED_GOOGLE_TOKEN_URIS.contains(&token_uri.as_str())
+        || sender.is_empty()
+        || !sender.bytes().all(|c| c.is_ascii_digit())
+        || !app_id.starts_with(&prefix)
+        || (!dev_app_id.is_empty() && !dev_app_id.starts_with(&prefix))
+    {
+        return None;
+    }
+    // Normalize into a standard service-account object so extra client fields are ignored by gcp_auth.
+    let sa_json = json!({
+        "type": "service_account",
+        "project_id": project,
+        "client_email": client_email,
+        "private_key": private_key,
+        "token_uri": token_uri,
+    })
+    .to_string();
+    let provider = CustomServiceAccount::from_json(&sa_json).ok()?;
+    let client_cfg = json!({
+        "project": project,
+        "appId": app_id,
+        "devAppId": dev_app_id,
+        "sender": sender,
+        "apiKey": api_key,
+    });
+    Some((provider, client_email, client_cfg))
+}
+
 impl Config {
     pub fn load() -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let mut config = Self::default();
@@ -20,36 +85,23 @@ impl Config {
             }
             config.origin = Some(origin)
         }
-        if let Ok(path) = env::var("HINA_FIREBASE_CREDENTIALS") {
-            let raw = std::fs::read_to_string(path)?;
-            let document: V = serde_json::from_str(&raw)?;
-            if document["token_uri"] != "https://oauth2.googleapis.com/token"
-                || document["type"] != "service_account"
+        if let Some(path) = env::var("FCM_CONFIG_FILE")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            match std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| parse_firebase_config(&raw))
             {
-                return Err("Expected Google service account credentials".into());
+                Some((provider, email, client_cfg)) => {
+                    config.fcm_email = Some(email);
+                    config.fcm = Some((provider, client_cfg));
+                }
+                None => {
+                    eprintln!("HINA-PUSH03 Invalid Firebase configuration in FCM_CONFIG_FILE.");
+                }
             }
-            let provider = CustomServiceAccount::from_json(&raw)?;
-            let project = provider
-                .project_id()
-                .ok_or("Missing project ID")?
-                .to_owned();
-            let app_id = env::var("HINA_FIREBASE_APP_ID")?;
-            let sender = app_id.split(':').nth(1).ok_or("Invalid Firebase app id")?;
-            let api_key = env::var("HINA_FIREBASE_API_KEY")?;
-            if !project
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                || !app_id.starts_with(&format!("1:{sender}:android:"))
-                || sender.is_empty()
-                || !sender.bytes().all(|c| c.is_ascii_digit())
-                || api_key.is_empty()
-            {
-                return Err("Invalid Firebase client configuration".into());
-            }
-            config.fcm = Some((
-                provider,
-                json!({"project":project,"appId":app_id,"sender":sender,"apiKey":api_key}),
-            ))
         }
         Ok(config)
     }
@@ -331,5 +383,53 @@ mod tests {
         ] {
             assert!(ntfy_topic(origin, &format!("{origin}{path}")).is_none());
         }
+    }
+
+    #[test]
+    fn parses_combined_firebase_config_and_rejects_invalid() {
+        let out = std::process::Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("openssl required for firebase test");
+        assert!(out.status.success());
+        let pem = String::from_utf8(out.stdout).unwrap();
+        let valid = json!({
+            "project_id": "demo-proj",
+            "client_email": "fcm@demo-proj.iam.gserviceaccount.com",
+            "private_key": pem,
+            "app_id": "1:123456:android:release",
+            "dev_app_id": "1:123456:android:dev",
+            "api_key": "AIzaTestKey",
+            "messaging_sender_id": "123456",
+        })
+        .to_string();
+        let (_, email, cfg) = parse_firebase_config(&valid).expect("valid firebase config");
+        assert_eq!(email, "fcm@demo-proj.iam.gserviceaccount.com");
+        assert_eq!(cfg["project"], "demo-proj");
+        assert_eq!(cfg["appId"], "1:123456:android:release");
+        assert_eq!(cfg["devAppId"], "1:123456:android:dev");
+        assert_eq!(cfg["sender"], "123456");
+        assert_eq!(cfg["apiKey"], "AIzaTestKey");
+        assert!(cfg.get("private_key").is_none());
+        assert!(cfg.get("client_email").is_none());
+
+        let bad_uri = json!({
+            "project_id": "demo-proj",
+            "client_email": "fcm@demo-proj.iam.gserviceaccount.com",
+            "private_key": pem,
+            "token_uri": "https://evil.example/token",
+            "app_id": "1:123456:android:release",
+            "api_key": "AIzaTestKey",
+            "sender_id": "123456",
+        })
+        .to_string();
+        assert!(parse_firebase_config(&bad_uri).is_none());
+        assert!(parse_firebase_config("{}").is_none());
     }
 }

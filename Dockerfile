@@ -14,8 +14,8 @@ RUN cargo build --locked --release --bins
 
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
- && mkdir -p /data/attachments /data/thumbnails \
- && chown -R 17840:17840 /data
+ && mkdir -p /data/attachments /data/thumbnails /run/hina \
+ && chown -R 17840:17840 /data /run/hina
 LABEL org.opencontainers.image.source="https://github.com/yrmuq/hina-server" org.opencontainers.image.licenses="GPL-3.0"
 COPY --from=build /src/target/release/hina-server /src/target/release/hina-mcp /usr/local/bin/
 ENV HINA_DATA_DIR=/data

@@ -798,7 +798,7 @@ function renderPanel() {
     const n = lastData.notifications;
     const rows = [
       [t("ntfy_label"), n.ntfyOrigin ? n.ntfyOrigin : t("not_configured")],
-      [t("fcm_label"), n.firebaseConfigured ? t("configured") : t("not_configured")],
+      [t("fcm_label"), n.firebaseConfigured ? (n.firebaseEmail ? `${t("configured")} (${n.firebaseEmail})` : t("configured")) : t("not_configured")],
       [t("direct_label"), t("enabled")]
     ];
     for (const [k, v] of rows) {

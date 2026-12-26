@@ -1,11 +1,6 @@
 services:
   server:
     environment:
-      HINA_FIREBASE_CREDENTIALS: /run/secrets/firebase
-      HINA_FIREBASE_APP_ID: ${HINA_FIREBASE_APP_ID:?set Android Firebase application ID}
-      HINA_FIREBASE_API_KEY: ${HINA_FIREBASE_API_KEY:?set Android Firebase API key}
-    secrets:
-      - firebase
-secrets:
-  firebase:
-    file: ${FIREBASE_SERVICE_FILE:?set private service account file outside this tree}
+      FCM_CONFIG_FILE: /run/hina/firebase.json
+    volumes:
+      - "${FCM_CONFIG_FILE:?set combined firebase.json file path}:/run/hina/firebase.json:ro"
