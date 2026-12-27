@@ -1,19 +1,21 @@
 services:
   prepare:
-    image: postgres:17.12@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a
+    image: ghcr.io/yrmuq/hina-server:${APP_TAG:-latest}
     user: "0:0"
     network_mode: none
     read_only: true
-    entrypoint: ["bash", "/init.sh", "prepare"]
+    security_opt: [no-new-privileges:true]
+    entrypoint: ["/usr/local/bin/hina-db-init", "stage"]
     volumes:
-      - ./db-init.sh:/init.sh:ro
-      - internal:/run/hina/internal
+      - hina_init:/run/hina/init
       - data:/data
   db:
     depends_on:
       prepare:
         condition: service_completed_successfully
     image: postgres:17.12@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a
+    entrypoint: ["bash", "/docker-entrypoint-initdb.d/10-hina.sh", "start-postgres"]
+    command: ["postgres"]
     restart: unless-stopped
     environment:
       APP_PASSWORD: ${APP_PASSWORD:-}
@@ -21,7 +23,7 @@ services:
       POSTGRES_USER: hina
       POSTGRES_PASSWORD: ${DB_PASSWORD:?set the database owner password}
     volumes:
-      - ./db-init.sh:/docker-entrypoint-initdb.d/10-hina.sh:ro
+      - hina_init:/docker-entrypoint-initdb.d:ro
       - pg:/var/lib/postgresql/data
       - internal:/run/hina/internal
     healthcheck:
@@ -57,6 +59,7 @@ services:
       HINA_PROXY_KEY: ${HINA_PROXY_KEY:-}
       FCM_CONFIG_FILE: "${FCM_CONFIG_FILE:+/run/hina/firebase.json}"
 volumes:
+  hina_init:
   internal:
   pg:
   data:

@@ -6,11 +6,19 @@ export APP_TAG="ci-local"
 DB_PASSWORD="$(openssl rand -hex 32)"
 export DB_PASSWORD
 docker tag "$IMAGE" "ghcr.io/yrmuq/hina-server:${APP_TAG}"
+# Only the Compose file should be needed from the checkout.
+checks=$PWD/tests
+project=$(mktemp -d)
+export COMPOSE_PROJECT_NAME="hina-smoke-$$"
+cp compose.yaml "$project/"
+cd "$project"
 cleanup() {
     if [[ -n ${custom:-} ]]; then
         docker rm -f "$custom" >/dev/null 2>&1 || true
     fi
     docker compose down -v >/dev/null 2>&1 || true
+    rm -f "$project/compose.yaml"
+    rmdir "$project"
 }
 custom=
 trap cleanup EXIT
@@ -19,22 +27,27 @@ for setting in HINA_DATA_DIR=/data HINA_STORAGE_BACKEND=local HINA_PUBLISHED_BIN
     HINA_PUBLIC=0.0.0.0:17840 HINA_PANEL=0.0.0.0:17841; do
     grep -Fxq "$setting" <<<"$defaults"
 done
-docker compose run --rm --no-deps prepare
-docker compose up --no-deps -d --wait db
+docker compose up -d --wait db
+test ! -e db-init.sh
+docker compose exec -T db test -x /docker-entrypoint-initdb.d/10-hina.sh
 docker compose exec -T db psql -U hina -d hina -Atc "SELECT rolsuper FROM pg_roles WHERE rolname='hina_app'" | grep -qx f
 docker compose exec -T db sh -c 'test -s /run/hina/internal/app-password'
 docker compose up --no-deps -d --no-build --pull never server
-bash tests/compose.sh
+bash "$checks/compose.sh"
 curl -fsS http://127.0.0.1:17841/setup | grep -q '"required":true'
 docker compose exec -T server sh -c 'test -s /data/hina.key && test -s /data/setup-code.txt'
 curl -fsS -H 'Host: hina.lan' http://127.0.0.1:17841/setup | grep -q '"needsProof":true'
 test "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Host: hina.lan' --json '{}' http://127.0.0.1:17841/setup/start)" = 401
 docker compose stop server
+# The staged script can be refreshed without rotating the application's password.
+docker compose run --rm --no-deps --pull never prepare
+docker compose restart db
+docker compose up --no-deps -d --wait db
 custom=$(docker compose run --rm -d --no-deps \
     -e HINA_PUBLIC=0.0.0.0:18840 -e HINA_PANEL=0.0.0.0:18841 \
     -e HINA_SETUP_CODE=false -e HINA_DATA_DIR=/data/custom -e HINA_KEY_FILE=/data/hina.key \
     -p 127.0.0.1:17840:18840 -p 127.0.0.1:17841:18841 server)
-bash tests/compose.sh
+bash "$checks/compose.sh"
 docker exec "$custom" sh -c 'test -d /data/custom/attachments && test ! -e /data/custom/setup-code.txt'
 curl -fsS -H 'Host: hina.lan' http://127.0.0.1:17841/setup | grep -q '"needsProof":false'
 curl -fsS -H 'Host: hina.lan' --json '{}' http://127.0.0.1:17841/setup/start -o /dev/null

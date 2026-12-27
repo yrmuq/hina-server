@@ -2,12 +2,26 @@
 # Used on first startup and for an explicit upgrade of an existing volume.
 set -euo pipefail
 internal=${HINA_INTERNAL_DIR:-/run/hina/internal}
-if [[ ${1:-} == prepare ]]; then
-    # Prepare the two mount roots only. Never change existing files recursively.
+# Use the postgres account of the running database image (Alpine and Debian differ).
+if [[ ${1:-} == start-postgres || ${1:-} == prepare ]]; then
     chown postgres:17840 "$internal"
     chmod 2750 "$internal"
+    if [[ $1 == start-postgres ]]; then
+        shift
+        exec docker-entrypoint.sh "$@"
+    fi
+fi
+if [[ ${1:-} == stage || ${1:-} == prepare ]]; then
+    # Change only the mount root, never the existing contents.
     if [[ ! -L /data && ( $(stat -c %u /data) == 0 || -z $(ls -A /data) ) ]]; then
         chown 17840:17840 /data
+    fi
+    if [[ $1 == stage ]]; then
+        tmp=$(mktemp /run/hina/init/.hina.XXXXXX)
+        trap 'rm -f "$tmp"' EXIT
+        cat "$0" > "$tmp"
+        chmod 0555 "$tmp"
+        mv -f "$tmp" /run/hina/init/10-hina.sh
     fi
     exit 0
 fi
