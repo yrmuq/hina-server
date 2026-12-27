@@ -4,7 +4,7 @@
 - Preserve persistent `server_id` and per-device identity proofs across hostname changes so a domain move does not invalidate local rows, TOTP, or media references.
 - Use one authorization and mutation path (`tasks::run`) for native clients, REST API, and MCP so no tool can bypass project scopes or granular permissions.
 - Reject non-HTTPS, credential-bearing, or private/loopback/metadata IP URLs on outgoing webhooks and MCP attachment URLs unless explicitly overridden for local tests.
-- Require proof from the private data directory for remote enrollment. Serialize browser and CLI creation of the first administrator and close setup permanently once an administrator exists.
+- Require proof from the private data directory for remote enrollment unless the operator explicitly sets `HINA_SETUP_CODE=false`. Serialize browser and CLI creation of the first administrator and close setup permanently once an administrator exists.
 - Retain the original key for existing profiles. Never generate a replacement when the database has encrypted accounts or a recorded key check.
 
 ## External Compatibility Constraints

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 IMAGE="${IMAGE:?IMAGE env var required}"
-unset APP_PASSWORD HINA_KEY
+unset APP_PASSWORD HINA_KEY HINA_SETUP_CODE
 export APP_TAG="ci-local"
 DB_PASSWORD="$(openssl rand -hex 32)"
 export DB_PASSWORD
@@ -27,10 +27,14 @@ docker compose up --no-deps -d --no-build --pull never server
 bash tests/compose.sh
 curl -fsS http://127.0.0.1:17841/setup | grep -q '"required":true'
 docker compose exec -T server sh -c 'test -s /data/hina.key && test -s /data/setup-code.txt'
+curl -fsS -H 'Host: hina.lan' http://127.0.0.1:17841/setup | grep -q '"needsProof":true'
+test "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Host: hina.lan' --json '{}' http://127.0.0.1:17841/setup/start)" = 401
 docker compose stop server
 custom=$(docker compose run --rm -d --no-deps \
     -e HINA_PUBLIC=0.0.0.0:18840 -e HINA_PANEL=0.0.0.0:18841 \
-    -e HINA_DATA_DIR=/data/custom -e HINA_KEY_FILE=/data/hina.key \
+    -e HINA_SETUP_CODE=false -e HINA_DATA_DIR=/data/custom -e HINA_KEY_FILE=/data/hina.key \
     -p 127.0.0.1:17840:18840 -p 127.0.0.1:17841:18841 server)
 bash tests/compose.sh
-docker exec "$custom" sh -c 'test -d /data/custom/attachments'
+docker exec "$custom" sh -c 'test -d /data/custom/attachments && test ! -e /data/custom/setup-code.txt'
+curl -fsS -H 'Host: hina.lan' http://127.0.0.1:17841/setup | grep -q '"needsProof":false'
+curl -fsS -H 'Host: hina.lan' --json '{}' http://127.0.0.1:17841/setup/start -o /dev/null

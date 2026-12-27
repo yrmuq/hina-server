@@ -33,6 +33,7 @@ Hina Server is a self-hosted Rust and Axum backend for the offline-first persona
 
 | Variable | Purpose |
 |---|---|
+| `HINA_SETUP_CODE` | Defaults to `true`. Only set `false` on a trusted network. Anyone who can reach the panel can then enroll the first administrator. Two-factor authentication stays enabled. |
 | `HINA_KEY` | Optional existing master key (64 hex digits). Fresh installations generate and keep `/data/hina.key` automatically |
 | `DATABASE_URL` | PostgreSQL connection string for the unprivileged `hina_app` role. With no password in the URL, Hina reads `/run/hina/internal/app-password` when available |
 | `HINA_DATA_DIR` | Directory for local attachments and thumbnails (default `/data`) |

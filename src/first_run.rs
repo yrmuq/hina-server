@@ -146,8 +146,14 @@ struct EnrollmentSession {
 }
 
 pub struct Setup {
-    proof: String,
+    proof: Option<String>,
     pending: Mutex<Option<EnrollmentSession>>,
+}
+
+impl Setup {
+    fn required_proof(&self, peer: SocketAddr, headers: &HeaderMap) -> Option<&str> {
+        self.proof.as_deref().filter(|_| !local(peer, headers))
+    }
 }
 
 pub async fn prepare(pool: &PgPool) -> Startup<Option<Arc<Setup>>> {
@@ -157,8 +163,15 @@ pub async fn prepare(pool: &PgPool) -> Startup<Option<Arc<Setup>>> {
     {
         return Ok(None);
     }
-    let proof = private_file(&data_dir().join("setup-code.txt"), 16, true)
-        .map_err(|_| "HINA-SET01 cannot prepare setup-code.txt in HINA_DATA_DIR")?;
+    // Only an explicit opt-out can disable proof for remote enrollment.
+    let proof = if env::var("HINA_SETUP_CODE").as_deref() == Ok("false") {
+        None
+    } else {
+        Some(
+            private_file(&data_dir().join("setup-code.txt"), 16, true)
+                .map_err(|_| "HINA-SET01 cannot prepare setup-code.txt in HINA_DATA_DIR")?,
+        )
+    };
     Ok(Some(Arc::new(Setup {
         proof,
         pending: Mutex::new(None),
@@ -198,14 +211,14 @@ pub async fn status(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     h: HeaderMap,
 ) -> Reply {
-    if app.setup.is_none() {
+    let Some(setup) = app.setup.as_deref() else {
         return Ok(Json(json!({"required":false})));
-    }
+    };
     let required: bool = query_scalar("SELECT NOT EXISTS(SELECT 1 FROM accounts WHERE admin)")
         .fetch_one(&app.pool)
         .await?;
     Ok(Json(
-        json!({"required":required,"needsProof":!local(peer,&h)}),
+        json!({"required":required,"needsProof":required && setup.required_proof(peer, &h).is_some()}),
     ))
 }
 
@@ -217,7 +230,9 @@ pub async fn start(
 ) -> Reply {
     let setup = available(&app).await?;
     let proof = body["proof"].as_str().unwrap_or("").trim();
-    if !local(peer, &h) && !bool::from(setup.proof.as_bytes().ct_eq(proof.as_bytes())) {
+    if let Some(expected) = setup.required_proof(peer, &h)
+        && !bool::from(expected.as_bytes().ct_eq(proof.as_bytes()))
+    {
         return Err(unauthorized());
     }
     let secret = Secret::generate().to_base32();

@@ -46,6 +46,7 @@ services:
       - internal:/run/hina/internal:ro
       - "${FCM_CONFIG_FILE:-/dev/null}:/run/hina/firebase.json:ro"
     environment:
+      HINA_SETUP_CODE: "${HINA_SETUP_CODE:-true}"
       HINA_KEY: ${HINA_KEY:-}
       DATABASE_URL: postgresql://hina_app${APP_PASSWORD:+:}${APP_PASSWORD:-}@db/hina
       HINA_STORAGE_BACKEND: ${HINA_STORAGE_BACKEND:-local}
