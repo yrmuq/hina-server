@@ -5,6 +5,24 @@ const I18N = {
     theme_light: "Light",
     theme_dark: "Dark",
     sign_in: "Sign in",
+    setup_title: "Create the first administrator",
+    setup_proof: "Server setup code",
+    setup_proof_hint: "Copy the one-time code from setup-code.txt in Hina’s data folder.",
+    setup_login: "Administrator login",
+    setup_login_hint: "Use 2–64 letters (A–Z), digits, dots, underscores or hyphens.",
+    setup_password: "Password (at least 12 characters)",
+    setup_repeat: "Repeat password",
+    setup_next: "Set up two-factor authentication",
+    setup_scan: "Scan this QR code in your authenticator. Enter the code within 10 minutes.",
+    setup_code: "Six-digit code",
+    setup_create: "Create administrator and sign in",
+    setup_back: "Start over",
+    setup_mismatch: "The passwords do not match.",
+    setup_invalid: "Check the login and password. Passwords must fit in 256 bytes.",
+    setup_denied: "Check the setup code in setup-code.txt.",
+    setup_wrong: "Check the six digits. If the QR code expired, start over.",
+    setup_busy: "Too many attempts. Wait a few minutes before trying again.",
+    setup_error: "Could not reach the server. Reload the page.",
     sign_out: "Sign out",
     new_invite: "New invitation (h)",
     refresh: "Refresh",
@@ -91,6 +109,24 @@ const I18N = {
     theme_light: "Светлая",
     theme_dark: "Тёмная",
     sign_in: "Войти",
+    setup_title: "Первый администратор",
+    setup_proof: "Код настройки сервера",
+    setup_proof_hint: "Скопируй одноразовый код из файла setup-code.txt в папке данных Hina.",
+    setup_login: "Логин администратора",
+    setup_login_hint: "От 2 до 64 символов. Подойдут латинские буквы, цифры, точка, дефис и подчёркивание.",
+    setup_password: "Пароль (от 12 символов)",
+    setup_repeat: "Повтори пароль",
+    setup_next: "Настроить двухфакторную защиту",
+    setup_scan: "Отсканируй QR-код в приложении для двухфакторной защиты. Введи код в течение 10 минут.",
+    setup_code: "Шесть цифр из приложения",
+    setup_create: "Создать администратора и войти",
+    setup_back: "Начать заново",
+    setup_mismatch: "Пароли не совпадают.",
+    setup_invalid: "Проверь логин и пароль. Длина пароля ограничена 256 байтами.",
+    setup_denied: "Проверь код из файла setup-code.txt.",
+    setup_wrong: "Проверь шесть цифр. Если время вышло, начни заново.",
+    setup_busy: "Слишком много попыток. Попробуй через несколько минут.",
+    setup_error: "Сервер не ответил. Обнови страницу.",
     sign_out: "Выйти",
     new_invite: "Новое приглашение (ч)",
     refresh: "Обновить",
@@ -345,7 +381,7 @@ async function request(path, body) {
   if (!response.ok) {
     let detail = "";
     try { const j = await response.json(); detail = j.code ? " · " + j.code + (j.error ? " (" + j.error + ")" : "") : ""; } catch {}
-    throw Error("HTTP " + response.status + detail);
+    throw Object.assign(Error("HTTP " + response.status + detail), {status: response.status});
   }
   return response.json();
 }
@@ -954,17 +990,89 @@ el("#themeSelect").onchange = (e) => { localStorage.setItem("hina_admin_theme", 
 applyTheme();
 applyI18n();
 
-el("#loginForm").onsubmit = async (ev) => {
-  ev.preventDefault();
-  const data = Object.fromEntries(new FormData(el("#loginForm")));
-  token = (await request("/login", data)).token;
+async function openPanel(session) {
+  token = session.token;
   scheduleSessionTimers();
   el("#loginForm").reset();
   el("#loginForm").hidden = true;
   el("#panel").hidden = false;
   el("#exit").hidden = false;
   await manage({ action: "list" });
+}
+
+el("#loginForm").onsubmit = async (ev) => {
+  ev.preventDefault();
+  await openPanel(await request("/login", Object.fromEntries(new FormData(ev.target))));
 };
+
+async function firstRun() {
+  const response = await fetch("/setup", {cache: "no-store"});
+  if (!response.ok) throw Error(t("setup_error"));
+  const state = await response.json();
+  if (!state.required) {
+    el("#loginForm").hidden = false;
+    return;
+  }
+  const form = el("#setupForm");
+  const fields = form.elements;
+  const identity = el("#setupIdentity");
+  const verify = el("#setupVerify");
+  const alert = el("#setupAlert");
+  let challenge = "";
+  form.hidden = false;
+  el("#proofBox").hidden = !state.needsProof;
+  fields.proof.required = state.needsProof;
+  const reset = () => {
+    challenge = "";
+    alert.textContent = "";
+    el("#setupQr").replaceChildren();
+    fields.code.value = "";
+    verify.disabled = verify.hidden = true;
+    identity.disabled = identity.hidden = false;
+  };
+  el("#setupBack").onclick = reset;
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    alert.textContent = "";
+    if (fields.password.value !== fields.confirm.value) {
+      alert.textContent = t("setup_mismatch");
+      return;
+    }
+    if (new TextEncoder().encode(fields.password.value).length > 256) {
+      alert.textContent = t("setup_invalid");
+      return;
+    }
+    const step = challenge ? verify : identity;
+    step.disabled = true;
+    try {
+      if (!challenge) {
+        const enrollment = await request("/setup/start", {proof: fields.proof.value});
+        el("#setupQr").replaceChildren(renderQrSvg(enrollment.qr));
+        challenge = enrollment.challenge;
+        identity.hidden = true;
+        verify.disabled = verify.hidden = false;
+        fields.code.focus();
+      } else {
+        const session = await request("/setup/finish", {
+          login: fields.login.value, password: fields.password.value,
+          challenge, code: fields.code.value
+        });
+        form.hidden = true;
+        form.reset();
+        reset();
+        await openPanel(session);
+      }
+    } catch (error) {
+      if (error.status === 404) return location.reload();
+      if (error.status === 400) reset();
+      alert.textContent = t(({400: "setup_invalid", 401: challenge ? "setup_wrong" : "setup_denied",
+        429: "setup_busy"})[error.status] || "setup_error");
+    } finally {
+      if (!step.hidden) step.disabled = false;
+    }
+  };
+}
+firstRun().catch(() => { el("#alert").textContent = t("setup_error"); });
 
 el("#invite").onclick = () => {
   const h = Number(el("#inviteHours").value) || 24;

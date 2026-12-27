@@ -3,6 +3,7 @@ mod api;
 mod delta;
 mod details;
 mod errors;
+mod first_run;
 mod media;
 mod proxy_conf;
 mod push;
@@ -40,6 +41,7 @@ pub struct App {
     pub blobs: media::BlobStore,
     pub pool: PgPool,
     pub key: Aes256Gcm,
+    setup: Option<Arc<first_run::Setup>>,
     pub dummy: String,
     pub decoders: Arc<Semaphore>,
     pub updates: tokio::sync::broadcast::Sender<Uuid>,
@@ -153,14 +155,7 @@ struct Credentials {
 }
 
 async fn authenticate(app: App, c: Credentials, admin: bool) -> Reply {
-    let login = c.login.trim().to_ascii_lowercase();
-    if !(2..=64).contains(&login.len())
-        || !login
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-    {
-        return Err(invalid());
-    }
+    let login = first_run::validate_login(&c.login)?;
     let _slot = app.capacity.try_acquire().map_err(|_| busy())?;
     let label = c.device.as_deref().unwrap_or("Hina");
     let using_recovery = c
@@ -477,17 +472,21 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| ".".into()));
         return proxy_conf::run(&host, &dir);
     }
-    let pool = PgPool::connect(&env::var("DATABASE_URL")?).await?;
+    let pool = first_run::connect().await?;
     let proxy = security::proxy_config(&pool).await?;
     raw_sql(include_str!("schema.sql")).execute(&pool).await?;
     tasks::migrate_inline_subtasks(&pool)
         .await
         .map_err(|e| format!("{} {}", e.code, e.slug))?;
     let server_id = ensure_server_id(&pool).await?;
-    let key = Aes256Gcm::new_from_slice(&hex::decode(env::var("HINA_KEY")?)?)
-        .map_err(|_| "HINA_KEY must have 32 bytes")?;
+    let key = first_run::master_key(&pool, server_id).await?;
     let blobs = media::BlobStore::from_env()?;
     let app = App {
+        setup: if command.is_none() {
+            first_run::prepare(&pool).await?
+        } else {
+            None
+        },
         server_id,
         started_at: Instant::now(),
         push: Arc::new(push::Config::load()?),
@@ -500,14 +499,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         capacity: Arc::new(Semaphore::new(4)),
     };
     if matches!(command.as_deref(), Some("bootstrap" | "reset-admin")) {
-        let login = env::var("HINA_ADMIN")?.to_ascii_lowercase();
-        if !(2..=64).contains(&login.len())
-            || !login
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-        {
-            return Err("invalid admin login".into());
-        }
+        let login = first_run::validate_login(&env::var("HINA_ADMIN")?)
+            .map_err(|_| "invalid admin login")?;
         let secret = env::var("HINA_ADMIN_TOTP")?;
         if secret.len() != 32 {
             return Err("Expected a 20-byte Base32 secret".into());
@@ -537,13 +530,11 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             tx.commit().await?;
             return Ok(());
         }
-        query("INSERT INTO accounts(id,login,password,secret,admin) SELECT $1,$2,$3,$4,true WHERE NOT EXISTS(SELECT 1 FROM accounts WHERE admin)")
-            .bind(Uuid::new_v4())
-            .bind(login)
-            .bind(pw)
-            .bind(seal(&app, &secret).map_err(|_| "secret")?)
-            .execute(&app.pool)
-            .await?;
+        let mut tx = app.pool.begin().await?;
+        first_run::create_admin(&app, &mut tx, &login, pw, &secret, 0)
+            .await
+            .map_err(|_| "could not create administrator")?;
+        tx.commit().await?;
         return Ok(());
     }
     if command.is_some() {
@@ -666,6 +657,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             "/login",
             post(|State(app), Json(c)| authenticate(app, c, true)),
         )
+        .route("/setup", get(first_run::status))
+        .route("/setup/start", post(first_run::start))
+        .route("/setup/finish", post(first_run::finish))
         .route("/manage", post(admin::manage))
         .layer(DefaultBodyLimit::max(4096))
         .layer(axum::middleware::from_fn_with_state(internal, security::guard))

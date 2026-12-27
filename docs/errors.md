@@ -6,6 +6,10 @@
 | `HINA-AUTH02` | Authenticated actor lacks permission or project scope for the requested operation |
 | `HINA-DB01` | Unexpected PostgreSQL query or transaction error |
 | `HINA-DB02` | Unique constraint violation (duplicate login, project, or identifier) |
+| `HINA-DB03` | Invalid internal database password file |
+| `HINA-KEY01` | The master key file is missing, malformed or inaccessible. Restore the original key for an existing database |
+| `HINA-KEY02` | The supplied master key does not match the database |
+| `HINA-SET01` | Cannot prepare the private first-run setup code in the data directory |
 | `HINA-NET01` | Blocked outbound URL (non-HTTPS, credentials in URL, or private/loopback/metadata IP via SSRF protection) |
 | `HINA-PUSH01` | Push wake delivery worker failed to claim or dispatch jobs from PostgreSQL |
 | `HINA-PUSH03` | Firebase is not configured or `FCM_CONFIG_FILE` is invalid (server continues without FCM) |

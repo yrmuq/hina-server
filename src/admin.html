@@ -19,6 +19,16 @@ button{background:var(--accent);color:#fff;border-color:transparent;cursor:point
 button.secondary{background:var(--accent-soft);color:var(--accent)}
 button.danger{background:var(--danger);color:#fff}
 button:disabled{opacity:.6;cursor:default}
+[hidden]{display:none!important}
+#setupForm h2{margin:0}
+#setupForm label{display:grid;gap:4px;font-weight:500;min-width:0}
+#setupForm input{min-width:0}
+#setupForm p{margin:0}
+#setupForm fieldset{display:grid;gap:12px;padding:0;border:0;margin:0;min-width:0}
+#setupQr{display:grid;justify-items:center}
+#setupQr svg{max-width:100%;height:auto;width:225px}
+#setupForm input[name=code]{text-align:center;letter-spacing:.3em;font-size:20px}
+@media(max-width:500px){main{padding:16px}body{padding:10px}#setupForm{margin:12px auto}}
 .login-box{max-width:400px;margin:32px auto;display:grid;gap:10px}
 .tabs{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px}
 .tabs button{background:var(--bg);color:var(--ink);border:1px solid var(--border)}
@@ -56,7 +66,39 @@ button:disabled{opacity:.6;cursor:default}
     </div>
   </header>
 
-  <form id="loginForm" class="login-box">
+  <form id="setupForm" class="login-box" hidden>
+    <h2 data-i18n="setup_title"></h2>
+    <fieldset id="setupIdentity">
+      <label id="proofBox" hidden>
+        <span data-i18n="setup_proof"></span>
+        <span class="meta" data-i18n="setup_proof_hint"></span>
+        <input name="proof" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </label>
+      <label><span data-i18n="setup_login"></span>
+        <input name="login" required minlength="2" maxlength="64" pattern="[A-Za-z0-9._\-]+" autocomplete="username" autocapitalize="off">
+        <span class="meta" data-i18n="setup_login_hint"></span>
+      </label>
+      <label><span data-i18n="setup_password"></span>
+        <input name="password" type="password" required minlength="12" maxlength="256" autocomplete="new-password">
+      </label>
+      <label><span data-i18n="setup_repeat"></span>
+        <input name="confirm" type="password" required minlength="12" maxlength="256" autocomplete="new-password">
+      </label>
+      <button type="submit" data-i18n="setup_next"></button>
+    </fieldset>
+    <fieldset id="setupVerify" hidden disabled>
+      <p data-i18n="setup_scan"></p>
+      <div id="setupQr"></div>
+      <label><span data-i18n="setup_code"></span>
+        <input name="code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="one-time-code">
+      </label>
+      <button type="submit" data-i18n="setup_create"></button>
+      <button type="button" class="secondary" id="setupBack" data-i18n="setup_back"></button>
+    </fieldset>
+    <p class="alert" role="alert" id="setupAlert"></p>
+  </form>
+
+  <form id="loginForm" class="login-box" hidden>
     <input name="login" required placeholder="Administrator" autocomplete="username">
     <input name="password" type="password" required placeholder="Password" autocomplete="current-password">
     <input name="code" inputmode="numeric" pattern="[0-9]{6}" required placeholder="TOTP (6 digits)" autocomplete="one-time-code">

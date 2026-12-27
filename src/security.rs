@@ -8,16 +8,22 @@ use std::net::{IpAddr, SocketAddr};
 use subtle::ConstantTimeEq;
 
 #[derive(Clone)]
+pub struct Proxy {
+    host: String,
+    key: Option<String>,
+}
+
+#[derive(Clone)]
 pub struct Gate {
     admin: bool,
-    proxy: Option<(String, String)>,
+    proxy: Option<Proxy>,
     pool: PgPool,
     slots: Arc<Semaphore>,
     watch: Arc<Semaphore>,
     budget: Arc<Mutex<HashMap<IpAddr, (Instant, u32)>>>,
 }
 impl Gate {
-    pub fn new(pool: PgPool, admin: bool, proxy: Option<(String, String)>) -> Self {
+    pub fn new(pool: PgPool, admin: bool, proxy: Option<Proxy>) -> Self {
         Self {
             admin,
             proxy,
@@ -69,7 +75,10 @@ impl Gate {
         if self.admin {
             // Trust X-Real-IP and X-Forwarded-Proto only when the configured proxy secret matches.
             if h.contains_key("x-hina-proxy") {
-                let Some((_, secret)) = &self.proxy else {
+                let Some(Proxy {
+                    key: Some(secret), ..
+                }) = &self.proxy
+                else {
                     return Err(denied());
                 };
                 if !bool::from(secret.as_bytes().ct_eq(header("x-hina-proxy")?.as_bytes())) {
@@ -83,11 +92,18 @@ impl Gate {
             }
             return Ok((peer, false));
         }
-        if let Some((host, secret)) = &self.proxy {
-            if !host.eq_ignore_ascii_case(host_hdr)
-                || header("x-forwarded-proto")? != "https"
-                || !bool::from(secret.as_bytes().ct_eq(header("x-hina-proxy")?.as_bytes()))
-            {
+        if let Some(Proxy { host, key: secret }) = &self.proxy {
+            if !host.eq_ignore_ascii_case(host_hdr) || header("x-forwarded-proto")? != "https" {
+                return Err(denied());
+            }
+            // Without a shared key only the transport peer is authoritative.
+            let Some(secret) = secret else {
+                if h.contains_key("x-hina-proxy") {
+                    return Err(denied());
+                }
+                return Ok((peer, false));
+            };
+            if !bool::from(secret.as_bytes().ct_eq(header("x-hina-proxy")?.as_bytes())) {
                 return Err(denied());
             }
             return Ok((header("x-real-ip")?.parse().map_err(|_| denied())?, true));
@@ -215,16 +231,24 @@ pub async fn guard(
         }
         if matches!(
             path,
-            "/api/v1/login" | "/login" | "/api/v1/refresh" | "/api/v1/identity/verify"
+            "/api/v1/login"
+                | "/login"
+                | "/setup/start"
+                | "/setup/finish"
+                | "/api/v1/refresh"
+                | "/api/v1/identity/verify"
         ) {
-            if g.admin && path == "/login" {
+            if g.admin && matches!(path, "/login" | "/setup/start" | "/setup/finish") {
                 check_lock(&g.pool, &format!("admin_fail_ip:{ip}")).await?;
                 limit(&g.pool, &format!("ip:true:{ip}:{path}"), 10).await?;
             } else {
                 limit(&g.pool, &format!("ip:{}:{ip}:{path}", g.admin), 30).await?;
             }
         }
-        let login = matches!(path, "/api/v1/login" | "/login");
+        let login = matches!(
+            path,
+            "/api/v1/login" | "/login" | "/setup/start" | "/setup/finish"
+        );
         let res = tokio::time::timeout(std::time::Duration::from_secs(30), next.run(req))
             .await
             .map_err(|_| timeout())?;
@@ -286,28 +310,33 @@ pub async fn guard(
 }
 pub async fn proxy_config(
     pool: &PgPool,
-) -> std::result::Result<Option<(String, String)>, Box<dyn std::error::Error>> {
+) -> std::result::Result<Option<Proxy>, Box<dyn std::error::Error>> {
     let host = env::var("HINA_PUBLIC_HOST").unwrap_or_default();
     let key = env::var("HINA_PROXY_KEY").unwrap_or_default();
-    if host.is_empty() && key.is_empty() {
+    if key.is_empty() {
         let bind = env::var("HINA_PUBLISHED_BIND").unwrap_or_else(|_| "127.0.0.1".into());
         if !bind.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
-            return Err("Non-loopback publication requires proxy mode".into());
+            return Err("Non-loopback publication requires a verified proxy key".into());
         }
-        return Ok(None);
+        if host.is_empty() {
+            return Ok(None);
+        }
     }
     if !matches!(url::Host::parse(&host),Ok(url::Host::Domain(ref domain)) if domain==&host && host.contains('.'))
-        || key.len() != 64
-        || hex::decode(&key).is_err()
-        || Some(&key) == env::var("HINA_KEY").ok().as_ref()
+        || (!key.is_empty() && (key.len() != 64 || hex::decode(&key).is_err()))
     {
-        return Err("Configure both HINA_PUBLIC_HOST (lowercase DNS name) and a separate random HINA_PROXY_KEY".into());
+        return Err(
+            "Check HINA_PUBLIC_HOST (lowercase DNS name) and optional HINA_PROXY_KEY".into(),
+        );
     }
     let unsafe_role:bool=query_scalar("SELECT rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls FROM pg_roles WHERE rolname=current_user").fetch_one(pool).await?;
     if unsafe_role {
         return Err("Refusing privileged PostgreSQL role in proxy mode".into());
     }
-    Ok(Some((host, key)))
+    Ok(Some(Proxy {
+        host,
+        key: (!key.is_empty()).then_some(key),
+    }))
 }
 pub type Tx<'a> = sqlx_core::transaction::Transaction<'a, sqlx_postgres::Postgres>;
 pub async fn audit(
@@ -753,5 +782,32 @@ pub async fn cleanup(app: App) {
             eprintln!("HINA-DB01 trash purge failed: {}", e.slug);
         }
         tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn host_only_proxy_rates_the_connection_peer() {
+        let pool = PgPool::connect_lazy("postgresql://localhost/hina").unwrap();
+        let proxy = Proxy {
+            host: "tasks.example.com".into(),
+            key: None,
+        };
+        let gate = Gate::new(pool, false, Some(proxy));
+        let peer = "192.0.2.1".parse().unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("host", "tasks.example.com".parse().unwrap());
+        assert!(gate.client(&h, peer).is_err());
+        h.insert("x-forwarded-proto", "https".parse().unwrap());
+        h.insert("x-real-ip", "192.0.2.10".parse().unwrap());
+        assert_eq!(gate.client(&h, peer).ok(), Some((peer, false)));
+        h.insert("x-hina-proxy", "unknown".parse().unwrap());
+        assert!(gate.client(&h, peer).is_err());
+        h.remove("x-hina-proxy");
+        h.insert("host", "other.example.com".parse().unwrap());
+        assert!(gate.client(&h, peer).is_err());
     }
 }

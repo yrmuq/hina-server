@@ -278,6 +278,18 @@ fn full_server_contracts() {
         thread::sleep(Duration::from_millis(100));
     }
     assert!(ready, "server failed to start");
+    let existing = client.call("GET", "/setup", None, "", 200, true, None);
+    assert_eq!(existing["required"], false);
+    client.call(
+        "POST",
+        "/setup/start",
+        Some(&json!({})),
+        "",
+        404,
+        true,
+        None,
+    );
+    client.call("GET", "/setup", None, "", 404, false, None);
 
     // Avoid TOTP window rollover mid-test.
     let rem = SystemTime::now()

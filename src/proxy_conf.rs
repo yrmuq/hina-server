@@ -49,14 +49,6 @@ pub fn run(host_arg: &str, dir: &Path) -> Result<(), Box<dyn std::error::Error>>
         return Err("Use a regular .env file with permissions 0600".into());
     }
     let raw = fs::read_to_string(&env_path)?;
-    let has_app_pw = raw.lines().any(|line| {
-        line.strip_prefix("APP_PASSWORD=").is_some_and(|v| {
-            v.len() == 64 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
-    });
-    if !has_app_pw {
-        return Err("Migrate the database role first. See docs/proxy-ru.md".into());
-    }
     let key = super::token();
     let mut entries: Vec<String> = raw
         .lines()

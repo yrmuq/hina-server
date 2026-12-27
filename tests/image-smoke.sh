@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 IMAGE="${IMAGE:?IMAGE env var required}"
-APP_PASSWORD="$(openssl rand -hex 32)"
+unset APP_PASSWORD HINA_KEY
 export APP_TAG="ci-local"
 DB_PASSWORD="$(openssl rand -hex 32)"
-HINA_KEY="$(openssl rand -hex 32)"
-export APP_PASSWORD DB_PASSWORD HINA_KEY
+export DB_PASSWORD
 docker tag "$IMAGE" "ghcr.io/yrmuq/hina-server:${APP_TAG}"
 cleanup() {
     if [[ -n ${custom:-} ]]; then
@@ -20,20 +19,18 @@ for setting in HINA_DATA_DIR=/data HINA_STORAGE_BACKEND=local HINA_PUBLISHED_BIN
     HINA_PUBLIC=0.0.0.0:17840 HINA_PANEL=0.0.0.0:17841; do
     grep -Fxq "$setting" <<<"$defaults"
 done
-docker compose up -d --wait db
+docker compose run --rm --no-deps prepare
+docker compose up --no-deps -d --wait db
 docker compose exec -T db psql -U hina -d hina -Atc "SELECT rolsuper FROM pg_roles WHERE rolname='hina_app'" | grep -qx f
-export HINA_ADMIN=operator
-HINA_ADMIN_PASSWORD="$(openssl rand -hex 24)"
-HINA_ADMIN_TOTP="$(openssl rand 20 | base32)"
-export HINA_ADMIN_PASSWORD HINA_ADMIN_TOTP
-docker compose run --rm --no-deps -e HINA_ADMIN -e HINA_ADMIN_PASSWORD -e HINA_ADMIN_TOTP server bootstrap
-unset HINA_ADMIN HINA_ADMIN_PASSWORD HINA_ADMIN_TOTP
-docker compose up -d --no-build --pull never
+docker compose exec -T db sh -c 'test -s /run/hina/internal/app-password'
+docker compose up --no-deps -d --no-build --pull never server
 bash tests/compose.sh
+curl -fsS http://127.0.0.1:17841/setup | grep -q '"required":true'
+docker compose exec -T server sh -c 'test -s /data/hina.key && test -s /data/setup-code.txt'
 docker compose stop server
 custom=$(docker compose run --rm -d --no-deps \
     -e HINA_PUBLIC=0.0.0.0:18840 -e HINA_PANEL=0.0.0.0:18841 \
-    -e HINA_DATA_DIR=/data/custom \
+    -e HINA_DATA_DIR=/data/custom -e HINA_KEY_FILE=/data/hina.key \
     -p 127.0.0.1:17840:18840 -p 127.0.0.1:17841:18841 server)
 bash tests/compose.sh
 docker exec "$custom" sh -c 'test -d /data/custom/attachments'

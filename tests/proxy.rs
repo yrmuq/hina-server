@@ -68,7 +68,8 @@ fn proxy_and_nginx_contracts() {
 
     let root = env::temp_dir().join(format!("hina-proxy-{}", Uuid::new_v4()));
     fs::create_dir_all(&root).unwrap();
-    let app_password = rand_hex(32);
+    let internal = root.join("internal");
+    fs::create_dir(&internal).unwrap();
     let env_path = root.join(".env");
     {
         let mut f = OpenOptions::new()
@@ -77,7 +78,7 @@ fn proxy_and_nginx_contracts() {
             .mode(0o600)
             .open(&env_path)
             .unwrap();
-        writeln!(f, "APP_PASSWORD={app_password}").unwrap();
+        writeln!(f, "DB_PASSWORD={}", rand_hex(32)).unwrap();
     }
 
     // Exercise `hina-server configure-proxy` twice to verify clean rotation without duplicates.
@@ -112,7 +113,8 @@ fn proxy_and_nginx_contracts() {
         Command::new("bash")
             .arg("db-init.sh")
             .env("PGHOST", &pghost)
-            .env("APP_PASSWORD", &app_password)
+            .env_remove("APP_PASSWORD")
+            .env("HINA_INTERNAL_DIR", &internal)
             .env("POSTGRES_DB", "proxy_test")
             .env("POSTGRES_USER", &user)
             .status()
@@ -120,6 +122,9 @@ fn proxy_and_nginx_contracts() {
             .success()
     );
 
+    let file = internal.join("app-password");
+    assert_eq!(fs::read_to_string(&file).unwrap().len(), 64);
+    assert_eq!(fs::metadata(&file).unwrap().mode() & 0o007, 0);
     let public = free_addr();
     let panel = free_addr();
     let hina_key = rand_hex(32);
@@ -147,6 +152,7 @@ fn proxy_and_nginx_contracts() {
         Command::new(binary)
             .arg("bootstrap")
             .env("DATABASE_URL", &app_url)
+            .env("HINA_INTERNAL_DIR", &internal)
             .env("HINA_KEY", &hina_key)
             .env("HINA_DATA_DIR", &data_dir)
             .env("HINA_PUBLIC_HOST", host)
@@ -162,6 +168,7 @@ fn proxy_and_nginx_contracts() {
     let _srv = ChildGuard(
         Command::new(binary)
             .env("DATABASE_URL", &app_url)
+            .env("HINA_INTERNAL_DIR", &internal)
             .env("HINA_KEY", &hina_key)
             .env("HINA_DATA_DIR", &data_dir)
             .env("HINA_PUBLIC", &public)

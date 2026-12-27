@@ -33,13 +33,13 @@ Hina Server is a self-hosted Rust and Axum backend for the offline-first persona
 
 | Variable | Purpose |
 |---|---|
-| `HINA_KEY` | Persistent 32-byte hex master key for encrypting TOTP seeds, push endpoints, and webhook secrets |
-| `DATABASE_URL` | PostgreSQL connection string (`hina_app` non-privileged role in proxy mode) |
+| `HINA_KEY` | Optional existing master key (64 hex digits). Fresh installations generate and keep `/data/hina.key` automatically |
+| `DATABASE_URL` | PostgreSQL connection string for the unprivileged `hina_app` role. With no password in the URL, Hina reads `/run/hina/internal/app-password` when available |
 | `HINA_DATA_DIR` | Directory for local attachments and thumbnails (default `/data`) |
 | `HINA_STORAGE_BACKEND` | `local` (default) or `s3` |
 | `HINA_PUBLIC` / `HINA_PANEL` | API and admin listen addresses inside Docker (defaults `0.0.0.0:17840` and `0.0.0.0:17841`) |
 | `HINA_PUBLISHED_BIND` | Host address used for the API proxy check (default `127.0.0.1`). The bundled Compose file sets this from `PUBLIC_BIND`. |
-| `HINA_PUBLIC_HOST` / `HINA_PROXY_KEY` | Reverse-proxy host validation and shared proxy header secret |
+| `HINA_PUBLIC_HOST` / `HINA_PROXY_KEY` | HTTPS host validation and optional shared key for verified client addresses |
 | `HINA_NTFY_ORIGIN` | Trusted HTTPS ntfy origin for UnifiedPush wake-ups |
 | `FCM_CONFIG_FILE` | Path to combined read-only `firebase.json` (`project_id`, `client_email`, `private_key`, `api_key`, `sender_id`, `app_id`, optional `dev_app_id`) for FCM wake-ups |
 
@@ -68,10 +68,15 @@ Use [compose.yaml](compose.yaml) with a placeholder `.env` file (`APP_TAG` unset
 
 | Container Path | Purpose |
 |---|---|
-| `/data` | Persistent attachments and generated thumbnails |
+| `/data` | Attachments, thumbnails and generated encryption key |
+| `/run/hina/internal` | Private shared volume with the application database password, read-only for Hina |
 | `/var/lib/postgresql/data` | PostgreSQL database storage |
 
-Initialize the administrator account once via `docker compose run --rm --no-deps server bootstrap` with `HINA_ADMIN`, `HINA_ADMIN_PASSWORD`, and `HINA_ADMIN_TOTP`, then sign in on port `17841` to generate user invitations. See [docs/proxy-ru.md](docs/proxy-ru.md) and [docs/errors.md](docs/errors.md) for reverse-proxy setup and error codes.
+For a new installation keep `db-init.sh` next to the Compose file and set `DB_PASSWORD` for the PostgreSQL owner. The one-shot preparation service sets up volume permissions. PostgreSQL creates the separate application password on its first start.
+
+Open the private admin page on port `17841`. If prompted, enter the one-time setup code from `/data/setup-code.txt` in the Hina container. Choose a login and password, scan the QR code in an authenticator and enter six digits. Hina signs you in and closes enrollment. Create an invitation for a separate planner account.
+
+Back up the database, both private volumes and your environment file together. Existing installations must retain the original `HINA_KEY` and database credentials. See [docs/proxy-ru.md](docs/proxy-ru.md) and [docs/errors.md](docs/errors.md) for reverse-proxy setup and error codes.
 
 ---
 
