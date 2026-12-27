@@ -44,7 +44,7 @@ Example n8n flow: resolve the destination project, stage each binary upload, the
   "dueDate": "2027-01-18",
   "dueTime": "15:30",
   "zone": "Europe/Berlin",
-  "reminders": [{"days": 0, "hours": 1, "minutes": 15}],
+  "reminders": [75],
   "priority": 2,
   "color": "#6485AF",
   "tags": ["home"],

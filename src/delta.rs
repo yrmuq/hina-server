@@ -23,11 +23,11 @@ pub async fn snapshot(
     tx: &mut security::Tx<'_>,
     ids: &[Uuid],
     request: &V,
-) -> Result<(Vec<V>, V, Vec<V>, bool)> {
+) -> Result<(Vec<V>, V, Vec<V>, bool, bool)> {
     let versions:V=query_scalar("SELECT coalesce(jsonb_object_agg(id::text,coalesce(version,0)),'{}') FROM unnest($1::uuid[]) p(id) LEFT JOIN project_clocks ON project=id")
         .bind(ids).fetch_one(&mut **tx).await?;
     if request["ackOnly"] == true {
-        return Ok((vec![], versions, vec![], true));
+        return Ok((vec![], versions, vec![], true, false));
     }
     if let Some(key) = request.get("only") {
         let tasks = query_scalar("SELECT body FROM tasks WHERE project=ANY($1) AND id=$2")
@@ -35,10 +35,10 @@ pub async fn snapshot(
             .bind(api::id(key)?)
             .fetch_all(&mut **tx)
             .await?;
-        return Ok((tasks, versions, vec![], false));
+        return Ok((tasks, versions, vec![], false, false));
     }
     let page = request["page"].as_i64().filter(|n| *n >= 0);
-    let limit = page.map(|_| 80_i64);
+    let limit = page.map(|_| 81_i64);
     let offset = page.unwrap_or(0);
     let previous = request["versions"].as_object();
     let delta = previous.is_some_and(|p| {
@@ -51,29 +51,45 @@ pub async fn snapshot(
             })
     });
     if !delta {
-        let tasks =
+        let mut tasks: Vec<V> =
             query_scalar("SELECT body FROM tasks WHERE project=ANY($1) ORDER BY updated DESC,id LIMIT $2 OFFSET $3")
                 .bind(ids).bind(limit).bind(offset)
                 .fetch_all(&mut **tx)
                 .await?;
-        return Ok((tasks, versions, Vec::new(), false));
+        let more = page.is_some() && tasks.len() > 80;
+        if more {
+            tasks.truncate(80);
+        }
+        return Ok((tasks, versions, Vec::new(), false, more));
     }
     let mut tasks = Vec::new();
     let mut removed = Vec::new();
     // Include acknowledged task IDs even on a duplicate receipt to resolve optimistic edits.
-    let changed = request["changes"]
+    let mut changed = request["changes"]
         .as_array()
         .ok_or_else(invalid)?
         .iter()
         .map(|c| api::id(&c["body"]["id"]))
         .collect::<Result<Vec<_>>>()?;
-    let rows=query("WITH diff AS (
+    if let Some(raw) = request.get("acknowledgedIds") {
+        let keys = raw.as_array().ok_or_else(invalid)?;
+        if keys.len() > 256 || !changed.is_empty() || offset == 0 {
+            return Err(invalid());
+        }
+        // This is a read hint. Restrict it to projects authorized on this page.
+        changed = keys.iter().map(api::id).collect::<Result<Vec<_>>>()?;
+    }
+    let mut rows=query("WITH diff AS (
         SELECT c.project,c.task FROM jsonb_each_text($2::jsonb) v
         JOIN task_changes c ON c.project=v.key::uuid AND c.version>v.value::bigint
         WHERE c.project=ANY($1)
         UNION SELECT project,id FROM tasks WHERE id=ANY($3) AND project=ANY($1)
         ) SELECT d.project,d.task,t.body FROM diff d LEFT JOIN tasks t ON t.id=d.task AND t.project=d.project ORDER BY t.updated DESC,d.task,d.project LIMIT $4 OFFSET $5")
         .bind(ids).bind(&request["versions"]).bind(changed).bind(limit).bind(offset).fetch_all(&mut **tx).await?;
+    let more = page.is_some() && rows.len() > 80;
+    if more {
+        rows.truncate(80);
+    }
     for row in rows {
         if let Some(task) = row.get::<Option<V>, _>("body") {
             tasks.push(task)
@@ -83,5 +99,5 @@ pub async fn snapshot(
             )
         }
     }
-    Ok((tasks, versions, removed, true))
+    Ok((tasks, versions, removed, true, more))
 }

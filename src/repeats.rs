@@ -46,12 +46,14 @@ pub struct RecurrenceRule {
     /// Optional inclusive end date YYYY-MM-DD
     #[serde(default)]
     pub end_date: Option<String>,
-    /// Optional maximum number of completions (>= 1)
+    /// Maximum scheduled slots, or completions in after-completion mode.
     #[serde(default)]
     pub max_count: Option<u32>,
     /// Completed count so far
     #[serde(default)]
     pub completed_count: u32,
+    #[serde(default)]
+    pub consumed_count: Option<u32>,
 }
 
 fn default_mode() -> String {
@@ -164,6 +166,7 @@ pub fn extract_rule(task: &Value) -> Option<RecurrenceRule> {
             by_month: vec![],
             end_date: None,
             max_count: None,
+            consumed_count: None,
             completed_count: task["completedCount"].as_u64().unwrap_or(0) as u32,
         });
     }
@@ -426,9 +429,12 @@ pub fn missed(task: &Value, today: NaiveDate) -> Option<u32> {
     Some(count)
 }
 
-/// Compute the next occurrence date after completing `task` on `today`.
-/// Returns `Ok(None)` when the series reached `endDate` or `maxCount`.
-pub fn next_after_completion(task: &Value, today: NaiveDate) -> Result<Option<NaiveDate>, ()> {
+/// Return the next date and total slots consumed, including skipped dates.
+pub fn advance(
+    task: &Value,
+    completed: chrono::NaiveDateTime,
+) -> Result<Option<(NaiveDate, u32)>, ()> {
+    let today = completed.date();
     let rule = extract_rule(task).ok_or(())?;
     let start = task["day"]
         .as_str()
@@ -439,44 +445,55 @@ pub fn next_after_completion(task: &Value, today: NaiveDate) -> Result<Option<Na
         .as_u64()
         .unwrap_or(start.day() as u64)
         .clamp(1, 31) as u32;
-    let new_completed = rule.completed_count.saturating_add(1);
-    if let Some(max) = rule.max_count {
-        if new_completed >= max {
-            return Ok(None);
-        }
+    let consumed = rule
+        .consumed_count
+        .unwrap_or(rule.completed_count)
+        .max(rule.completed_count);
+    let remaining = rule.max_count.map(|n| n.saturating_sub(consumed));
+    if remaining.is_some_and(|n| n <= 1) {
+        return Ok(None);
     }
-    let candidate = if rule.mode == "after_completion" {
-        let base_anchor = today.day();
-        step_scheduled(today, base_anchor, &rule).ok_or(())?
+    let (candidate, slots) = if rule.mode == "after_completion" {
+        (step_scheduled(today, today.day(), &rule).ok_or(())?, 1)
     } else {
-        // User rule 3A: one completion closes all missed backlog; next is strictly after today
-        // (or strictly after start if completed early).
-        let cutoff = today.max(start);
-        let mut cur = start;
-        let mut guard = 0u32;
-        if rule.freq == "daily" {
-            let step = rule.interval.max(1) as i64;
-            let k = ((cutoff - start).num_days() / step + 1).max(1);
-            start
-                .checked_add_days(Days::new((k * step) as u64))
-                .ok_or(())?
-        } else if rule.freq == "weekly" && rule.by_weekday.is_empty() {
-            let step = rule.interval.max(1) as i64 * 7;
-            let k = ((cutoff - start).num_days() / step + 1).max(1);
-            start
-                .checked_add_days(Days::new((k * step) as u64))
-                .ok_or(())?
+        // A future slot later today survives backlog completion. Always consume the selected slot.
+        let later_today = task["time"]
+            .as_str()
+            .and_then(|t| chrono::NaiveTime::parse_from_str(t, "%H:%M").ok())
+            .is_some_and(|t| t > completed.time());
+        let cutoff = if later_today && today > start {
+            today.pred_opt().ok_or(())?
         } else {
+            today.max(start)
+        };
+        if rule.freq == "daily" || (rule.freq == "weekly" && rule.by_weekday.is_empty()) {
+            let days = i64::from(rule.interval) * if rule.freq == "daily" { 1 } else { 7 };
+            let n = (cutoff - start).num_days() / days + 1;
+            (
+                start
+                    .checked_add_days(Days::new((n * days) as u64))
+                    .ok_or(())?,
+                n as u32,
+            )
+        } else {
+            let mut cur = start;
+            let mut n = 0u32;
             while cur <= cutoff {
-                guard += 1;
-                if guard > 20_000 {
+                n += 1;
+                if remaining.is_some_and(|limit| n >= limit) {
+                    return Ok(None);
+                }
+                if n > 20_000 {
                     return Err(());
                 }
                 cur = step_scheduled(cur, anchor, &rule).ok_or(())?;
             }
-            cur
+            (cur, n)
         }
     };
+    if remaining.is_some_and(|n| slots >= n) {
+        return Ok(None);
+    }
     if let Some(end) = rule
         .end_date
         .as_deref()
@@ -486,7 +503,12 @@ pub fn next_after_completion(task: &Value, today: NaiveDate) -> Result<Option<Na
             return Ok(None);
         }
     }
-    Ok(Some(candidate))
+    Ok(Some((candidate, consumed.saturating_add(slots))))
+}
+
+#[cfg(test)]
+fn next_after_completion(task: &Value, today: NaiveDate) -> Result<Option<NaiveDate>, ()> {
+    advance(task, today.and_hms_opt(23, 59, 59).unwrap()).map(|next| next.map(|(day, _)| day))
 }
 
 #[cfg(test)]
@@ -599,6 +621,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scheduled_slots_and_completions_are_separate() {
+        let when = "2026-12-21T09:00:00".parse().unwrap();
+        let mut task =
+            json!({"day":"2026-12-19","time":"10:00","recurrence":{"freq":"daily","maxCount":3}});
+        assert_eq!(
+            advance(&task, when),
+            Ok(Some(("2026-12-21".parse().unwrap(), 2)))
+        );
+        assert_eq!(
+            advance(&task, "2026-12-21T10:00:00".parse().unwrap()),
+            Ok(None)
+        );
+        task["recurrence"]["mode"] = json!("after_completion");
+        assert_eq!(
+            advance(&task, when),
+            Ok(Some(("2026-12-22".parse().unwrap(), 1)))
+        );
+    }
     #[test]
     fn golden_examples_match() {
         let raw = include_str!("../docs/examples.json");

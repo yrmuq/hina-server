@@ -268,6 +268,23 @@ pub async fn list_projects_api(
     Ok(Json(json!({"projects": projects})))
 }
 
+// Reserve foreign keys before serializing event IDs. No other work follows the insertion.
+async fn lock_event_references(
+    tx: &mut security::Tx<'_>,
+    actors: &[Uuid],
+    projects: &[Uuid],
+) -> Result<()> {
+    query(
+        "SELECT a.id FROM accounts a CROSS JOIN projects p
+           WHERE a.id=ANY($1) AND p.id=ANY($2) ORDER BY a.id,p.id FOR KEY SHARE OF a,p",
+    )
+    .bind(actors)
+    .bind(projects)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 pub async fn create_or_share_project(app: &App, a: &Auth, v: &V) -> Reply {
     let mut tx = app.pool.begin().await?;
     if let Some(login) = v["share"].as_str() {
@@ -297,6 +314,11 @@ pub async fn create_or_share_project(app: &App, a: &Auth, v: &V) -> Reply {
         if user == a.uid {
             return Err(invalid());
         }
+        // Change the root version so a concurrent private import must retry its snapshot.
+        query("UPDATE projects SET updated_at=clock_timestamp() WHERE id=$1")
+            .bind(root)
+            .execute(&mut *tx)
+            .await?;
         if v["remove"] == true {
             query("DELETE FROM members WHERE project=$1 AND actor=$2")
                 .bind(root)
@@ -329,13 +351,14 @@ pub async fn create_or_share_project(app: &App, a: &Auth, v: &V) -> Reply {
             )
             .await?;
         }
+        push::enqueue(&mut tx, &[root], a.family, Some("invite")).await?;
+        lock_event_references(&mut tx, &[a.uid, user], &[root]).await?;
         query("INSERT INTO events(project,actor,recipient,action) VALUES($1,$2,$3,'invite')")
             .bind(root)
             .bind(a.uid)
             .bind(user)
             .execute(&mut *tx)
             .await?;
-        push::enqueue(&mut tx, &[root], a.family, Some("invite")).await?;
         tx.commit().await?;
         let _ = app.updates.send(root);
         return Ok(Json(json!({"ok": true})));
@@ -935,18 +958,29 @@ fn merge(old: &V, base: &V, edit: &V) -> Result<V> {
             out["daily"] = json!(false);
             out["repeat"] = json!("");
         } else {
-            let mut parsed: repeats::RecurrenceRule =
+            let parsed: repeats::RecurrenceRule =
                 serde_json::from_value(rec.clone()).map_err(|_| invalid())?;
             if !repeats::validate_rule(&parsed) {
                 return Err(invalid());
             }
-            if let Some(old_cnt) = old["recurrence"]["completedCount"].as_u64() {
-                parsed.completed_count = old_cnt as u32;
-                out["recurrence"]["completedCount"] = json!(old_cnt);
+            for counter in ["completedCount", "consumedCount"] {
+                if let Some(n) = old["recurrence"][counter].as_u64() {
+                    out["recurrence"][counter] = json!(n);
+                } else if !old.is_null() {
+                    out["recurrence"]
+                        .as_object_mut()
+                        .ok_or_else(invalid)?
+                        .remove(counter);
+                }
             }
             out["daily"] = json!(true);
             out["repeat"] = json!(parsed.freq);
         }
+    }
+    if old["daily"] == true && out["daily"] == false {
+        out.as_object_mut()
+            .ok_or_else(invalid)?
+            .remove("completedCount");
     }
     // Older series could carry a null checklist after the first completion.
     if out.get("subtasks").is_some_and(V::is_null) {
@@ -1004,23 +1038,44 @@ fn merge(old: &V, base: &V, edit: &V) -> Result<V> {
 pub async fn migrate_inline_subtasks(pool: &PgPool) -> Result<()> {
     let mut tx = pool.begin().await?;
     let rows = query(
-        "SELECT id, project, body FROM tasks \
-         WHERE jsonb_typeof(body->'subtasks') = 'array' AND jsonb_array_length(body->'subtasks') > 0",
+        "SELECT id, project, body->'subtasks' AS items FROM tasks
+         WHERE jsonb_typeof(body->'subtasks')='array' AND body->'subtasks'<>'[]'::jsonb
+         ORDER BY id FOR UPDATE",
     )
     .fetch_all(&mut *tx)
     .await?;
     for row in rows {
-        let root_id: Uuid = row.get("id");
+        let root: Uuid = row.get("id");
         let project: Uuid = row.get("project");
-        let mut body: V = row.get("body");
-        let subs = body["subtasks"].as_array().cloned().unwrap_or_default();
-        materialize_inline_subtasks(&mut tx, root_id, project, &subs, None).await?;
-        if let Some(obj) = body.as_object_mut() {
-            obj.remove("subtasks");
+        let items: V = row.get("items");
+        query(
+            "INSERT INTO legacy_subtask_backups(task,items) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+        )
+        .bind(root)
+        .bind(&items)
+        .execute(&mut *tx)
+        .await?;
+        query("SAVEPOINT migrate_tree").execute(&mut *tx).await?;
+        let mut writes = delta::Writes::default();
+        let subs = items.as_array().ok_or_else(invalid)?;
+        match materialize_inline_subtasks(&mut tx, root, project, subs, &mut writes).await {
+            Ok(()) => {
+                query("UPDATE tasks SET body=body-'subtasks',rev=rev+1,updated=now() WHERE id=$1")
+                    .bind(root)
+                    .execute(&mut *tx)
+                    .await?;
+                writes.record(project, root);
+                writes.commit(&mut tx).await?;
+            }
+            Err(err) if err.status.is_client_error() => {
+                query("ROLLBACK TO SAVEPOINT migrate_tree")
+                    .execute(&mut *tx)
+                    .await?;
+                eprintln!("HINA-DB07 legacy subtask tree retained for repair");
+            }
+            Err(err) => return Err(err),
         }
-        query("UPDATE tasks SET body=$2 WHERE id=$1")
-            .bind(root_id)
-            .bind(&body)
+        query("RELEASE SAVEPOINT migrate_tree")
             .execute(&mut *tx)
             .await?;
     }
@@ -1033,95 +1088,79 @@ async fn materialize_inline_subtasks(
     root_id: Uuid,
     project: Uuid,
     subs: &[V],
-    mut writes: Option<&mut delta::Writes>,
+    writes: &mut delta::Writes,
 ) -> Result<()> {
-    let mut known_ids = std::collections::HashSet::new();
-    known_ids.insert(root_id);
+    let mut known_ids = std::collections::HashSet::from([root_id]);
     for item in subs {
-        let cid = item
-            .get("id")
-            .and_then(|v| api::id(v).ok())
-            .unwrap_or_else(Uuid::new_v4);
-        if cid == root_id || known_ids.contains(&cid) {
-            continue;
+        let cid = match item.get("id") {
+            None | Some(V::Null) => Uuid::new_v4(),
+            Some(value) => api::id(value)?,
+        };
+        if !known_ids.insert(cid) {
+            return Err(conflict("subtask_conflict"));
         }
-        let title = item["title"].as_str().unwrap_or("").trim();
-        if title.is_empty() || title.len() > 2000 {
-            continue;
+        let parent = match item.get("parent") {
+            None | Some(V::Null) => root_id,
+            Some(v) if v.as_str() == Some("") => root_id,
+            Some(v) => api::id(v)?,
+        };
+        if parent == cid || !known_ids.contains(&parent) {
+            return Err(invalid());
         }
-        let parent_id = item
-            .get("parent")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .filter(|p| known_ids.contains(p))
-            .unwrap_or(root_id);
-        let due_day: Option<String> = item["day"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
-            .map(|d| d.to_string());
-        let done = item["done"] == true;
-        let sort_order = item["sortOrder"]
-            .as_str()
-            .filter(|s| s.len() <= 64)
-            .unwrap_or("n")
-            .to_owned();
-        let mut child_body = json!({
-            "id": cid,
-            "project": project,
-            "parent": parent_id,
-            "title": title,
-            "done": done,
-            "sortOrder": sort_order,
-            "rev": 1
-        });
-        for k in [
-            "day",
-            "time",
-            "priority",
-            "description",
-            "url",
-            "fileUrl",
-            "tags",
-            "color",
-        ] {
-            if let Some(val) = item.get(k).filter(|v| !v.is_null()) {
-                if k == "color" && !val.as_str().is_some_and(valid_color) {
-                    continue;
-                }
-                if k == "time"
-                    && !val.as_str().is_some_and(|t| {
-                        t.is_empty() || chrono::NaiveTime::parse_from_str(t, "%H:%M").is_ok()
-                    })
-                {
-                    continue;
-                }
-                child_body[k] = val.clone();
-            }
+        let mut child = merge(&V::Null, &V::Null, item)?;
+        if child.as_object().ok_or_else(invalid)?.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "id" | "parent"
+                    | "title"
+                    | "done"
+                    | "day"
+                    | "time"
+                    | "priority"
+                    | "sortOrder"
+                    | "description"
+                    | "url"
+                    | "fileUrl"
+                    | "tags"
+                    | "color"
+                    | "reminders"
+                    | "offset"
+                    | "zone"
+            )
+        }) {
+            return Err(invalid());
         }
-        let tags = extract_tags(&child_body);
+        child["id"] = json!(cid);
+        child["project"] = json!(project);
+        child["parent"] = json!(parent);
+        child["done"] = json!(child["done"] == true);
+        child["rev"] = json!(1);
+        let sort = child["sortOrder"].as_str().unwrap_or("n").to_owned();
+        child["sortOrder"] = json!(sort);
+        let due = child["day"].as_str().filter(|d| !d.is_empty());
         let inserted = query(
-            "INSERT INTO tasks(id,project,parent,body,due_day,done,deleted_at,sort_order,tags) \
-             VALUES($1,$2,$3,$4,$5::date,$6,NULL,$7,$8) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO tasks(id,project,parent,body,due_day,done,deleted_at,sort_order,tags)
+             SELECT $1,$2,$3, CASE WHEN deleted_at IS NULL THEN $4::jsonb ELSE
+                $4::jsonb || jsonb_build_object('deleted',true,'deletedAt',deleted_at) END,
+                $5::text::date,$6,deleted_at,$7,$8
+             FROM tasks WHERE id=$9 ON CONFLICT(id) DO NOTHING",
         )
         .bind(cid)
         .bind(project)
-        .bind(parent_id)
-        .bind(&child_body)
-        .bind(&due_day)
-        .bind(done)
-        .bind(&sort_order)
-        .bind(&tags)
+        .bind(parent)
+        .bind(&child)
+        .bind(due)
+        .bind(child["done"] == true)
+        .bind(sort)
+        .bind(extract_tags(&child))
+        .bind(root_id)
         .execute(&mut **tx)
         .await?
         .rows_affected();
-        if inserted == 1 {
-            known_ids.insert(cid);
-            if let Some(w) = writes.as_deref_mut() {
-                w.record(project, cid);
-            }
+        if inserted != 1 {
+            return Err(conflict("subtask_conflict"));
         }
+        writes.record(project, cid);
     }
     Ok(())
 }
@@ -1234,9 +1273,46 @@ async fn relocate_images(
     Ok(!mapped.is_empty())
 }
 
+fn completion_clock(
+    task: &V,
+    instant: chrono::DateTime<chrono::FixedOffset>,
+) -> Result<chrono::NaiveDateTime> {
+    let Some(zone) = task["zone"].as_str().filter(|s| !s.is_empty()) else {
+        return Ok(instant.naive_local());
+    };
+    let zone = jiff::tz::TimeZone::get(zone).map_err(|_| invalid())?;
+    let timestamp = jiff::Timestamp::from_second(instant.timestamp()).map_err(|_| invalid())?;
+    let offset =
+        chrono::FixedOffset::east_opt(zone.to_offset(timestamp).seconds()).ok_or_else(invalid)?;
+    Ok(instant.with_timezone(&offset).naive_local())
+}
+
+fn allows_edit(a: &Auth, old: &V, base: &V, edit: &V) -> bool {
+    let delete = edit["deleted"] == true && old["deleted"] != true;
+    if delete && !a.can("tasks:delete") {
+        return false;
+    }
+    if a.can("tasks:update") {
+        return true;
+    }
+    let field = if delete {
+        "deleted"
+    } else if edit.get("comments").is_some() && a.can("comments:write") {
+        "comments"
+    } else {
+        return false;
+    };
+    edit.as_object()
+        .is_some_and(|fields| fields.iter().all(|(k, v)| k == field || *v == base[k]))
+}
+
 pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
+    let changes = v["changes"].as_array().ok_or_else(invalid)?;
+    if changes.len() > 256 {
+        return Err(invalid());
+    }
     let mut tx = app.pool.begin().await?;
-    if v["page"].is_number() {
+    if v["page"].is_number() || changes.iter().any(|c| c["privateOnly"] == true) {
         query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             .execute(&mut *tx)
             .await?;
@@ -1245,10 +1321,6 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         .bind(a.uid)
         .execute(&mut *tx)
         .await?;
-    let changes = v["changes"].as_array().ok_or_else(invalid)?;
-    if changes.len() > 256 {
-        return Err(invalid());
-    }
     let projects = fetch_projects(&mut tx, a).await?;
     let allowed = |id: Uuid| projects.iter().any(|p| p["id"] == id.to_string());
     let can_write_proj = |id: Uuid| {
@@ -1273,6 +1345,10 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         .ok_or_else(denied)?;
     let mut writes = delta::Writes::default();
     let mut touched = std::collections::HashSet::new();
+    let mut event_projects = Vec::new();
+    let mut event_tasks = Vec::new();
+    let mut event_actions = Vec::new();
+    let mut private_projects = std::collections::HashSet::new();
     let mut root_actions: std::collections::BTreeMap<
         Uuid,
         std::collections::BTreeSet<&'static str>,
@@ -1322,15 +1398,8 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         if rev == 0 && !a.can("tasks:create") {
             return Err(denied());
         }
-        if rev > 0 {
-            if edit["deleted"] == true && old["deleted"] != true && !a.can("tasks:delete") {
-                return Err(denied());
-            }
-            if !a.can("tasks:update")
-                && !(edit.get("comments").is_some() && a.can("comments:write"))
-            {
-                return Err(denied());
-            }
+        if rev > 0 && !allows_edit(a, &old, &c["base"], edit) {
+            return Err(denied());
         }
         if old.is_null() != c["base"].is_null() {
             return Err(conflict("conflict"));
@@ -1450,6 +1519,20 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         if !allowed(project) || !can_write_proj(project) {
             return Err(denied());
         }
+        if c["privateOnly"] == true && private_projects.insert(project) {
+            query(
+                "SELECT root.id FROM projects p JOIN projects root ON root.id=p.root
+                   WHERE p.id=$1 AND p.owner_id=$2 AND root.owner_id=$2
+                   AND p.deleted_at IS NULL AND root.deleted_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM members WHERE project=root.id)
+                   FOR SHARE OF p, root",
+            )
+            .bind(project)
+            .bind(a.uid)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(denied)?;
+        }
         // Materialize any legacy inline subtasks into real child task rows.
         let inline_subtasks = body
             .as_object_mut()
@@ -1493,7 +1576,7 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                 }
             }
         }
-        if !old.is_null() && old == body {
+        if !old.is_null() && old == body && inline_subtasks.is_empty() {
             continue;
         }
         if old["successor"].is_string() && body["done"] != true {
@@ -1512,16 +1595,17 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                 .as_str()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .filter(|dt| *dt <= chrono::Utc::now());
-            body["completedAt"] = if imported {
-                json!(original_time.map(|t| t.to_rfc3339()))
+            let completed = original_time.unwrap_or_else(|| chrono::Utc::now().fixed_offset());
+            body["completedAt"] = if imported && original_time.is_none() {
+                V::Null
             } else {
-                json!(chrono::Utc::now().to_rfc3339())
+                json!(completed.to_rfc3339())
             };
             if !imported && body["daily"] == true && body["deleted"] != true {
-                let next_date =
-                    repeats::next_after_completion(&body, chrono::Utc::now().date_naive())
-                        .map_err(|_| invalid())?;
-                if let Some(next) = next_date {
+                let local = completion_clock(&body, completed)?;
+                if let Some((next, consumed)) =
+                    repeats::advance(&body, local).map_err(|_| invalid())?
+                {
                     let child = Uuid::new_v4();
                     writes.record(project, child);
                     let mut successor = body.clone();
@@ -1532,10 +1616,11 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                     successor["done"] = json!(false);
                     if let Some(rec) = successor.get_mut("recurrence").and_then(V::as_object_mut) {
                         let prev_cnt = rec.get("completedCount").and_then(V::as_u64).unwrap_or(0);
-                        rec.insert("completedCount".into(), json!(prev_cnt + 1));
+                        rec.insert("completedCount".into(), json!(prev_cnt.saturating_add(1)));
+                        rec.insert("consumedCount".into(), json!(consumed));
                     }
                     let prev_cnt = successor["completedCount"].as_u64().unwrap_or(0);
-                    successor["completedCount"] = json!(prev_cnt + 1);
+                    successor["completedCount"] = json!(prev_cnt.saturating_add(1));
                     successor["day"] = json!(next.to_string());
                     successor["id"] = json!(child);
                     successor["rev"] = json!(1);
@@ -1702,7 +1787,10 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         }
 
         if !inline_subtasks.is_empty() {
-            materialize_inline_subtasks(&mut tx, id, project, &inline_subtasks, Some(&mut writes))
+            if !a.can("tasks:create") {
+                return Err(denied());
+            }
+            materialize_inline_subtasks(&mut tx, id, project, &inline_subtasks, &mut writes)
                 .await?;
         }
 
@@ -1794,13 +1882,9 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
             "edit"
         };
         root_actions.entry(current_root).or_default().insert(action);
-        query("INSERT INTO events(project,actor,task,action) VALUES($1,$2,$3,$4)")
-            .bind(project)
-            .bind(a.uid)
-            .bind(id)
-            .bind(action)
-            .execute(&mut *tx)
-            .await?;
+        event_projects.push(project);
+        event_tasks.push(id);
+        event_actions.push(action);
 
         let wh_event = match action {
             "create" => "task.created",
@@ -1824,18 +1908,21 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         .iter()
         .map(|p| api::id(&p["id"]))
         .collect::<Result<Vec<_>>>()?;
-    let cursor: i64 = query_scalar("SELECT coalesce(max(seq),0) FROM events WHERE project=ANY($1)")
-        .bind(&ids)
-        .fetch_one(&mut *tx)
-        .await?;
-    let (tasks, versions, removed, delta) = delta::snapshot(&mut tx, &ids, v).await?;
+    let mut cursor: i64 =
+        query_scalar("SELECT coalesce(max(seq),0) FROM events WHERE project=ANY($1)")
+            .bind(&ids)
+            .fetch_one(&mut *tx)
+            .await?;
+    let (tasks, versions, removed, delta, more_tasks) = delta::snapshot(&mut tx, &ids, v).await?;
     let after = v["afterEvent"].as_i64().filter(|p| *p >= 0);
-    let events: Vec<V> = query_scalar(
+    let mut events: Vec<V> = query_scalar(
         "SELECT jsonb_build_object('id',seq,'actor',login,'task',task,'action',action,'project',project,'created',created)
          FROM events JOIN accounts ON actor=id WHERE project=ANY($1) AND actor!=$2
          AND (recipient IS NULL OR recipient=$2) AND ($3::bigint IS NULL OR seq>$3)
-         ORDER BY CASE WHEN $3 IS NOT NULL THEN seq END ASC,seq DESC LIMIT 100",
+         ORDER BY CASE WHEN $3 IS NOT NULL THEN seq END ASC,seq DESC LIMIT 101",
     ).bind(&ids).bind(a.uid).bind(after).fetch_all(&mut *tx).await?;
+    let more_events = after.is_some() && events.len() > 100;
+    events.truncate(100);
     let trash: Vec<V> = if a.kind == "native" && v["includeTrash"] == true {
         query_scalar("SELECT jsonb_build_object('id',id,'name',name,'deleted',true,'owner',owner_id,'parent',parent,'root',root,'deletedAt',deleted_at) FROM projects WHERE owner_id=$1 AND deleted_at IS NOT NULL ORDER BY deleted_at DESC,id").bind(a.uid).fetch_all(&mut *tx).await?
     } else {
@@ -1847,6 +1934,23 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
             push::enqueue(&mut tx, &[*root_id], a.family, Some(act)).await?;
         }
     }
+    // Allocate event numbers only after the task writes, snapshot and wake queues are ready.
+    if !event_tasks.is_empty() {
+        lock_event_references(&mut tx, &[a.uid], &event_projects).await?;
+        let seq: i64 = query_scalar(
+            "WITH appended AS (
+            INSERT INTO events(project,actor,task,action)
+            SELECT p,$1,t,a FROM unnest($2::uuid[],$3::uuid[],$4::text[]) AS u(p,t,a)
+            RETURNING seq) SELECT max(seq) FROM appended",
+        )
+        .bind(a.uid)
+        .bind(event_projects)
+        .bind(event_tasks)
+        .bind(event_actions)
+        .fetch_one(&mut *tx)
+        .await?;
+        cursor = cursor.max(seq);
+    }
     tx.commit().await?;
     for root in touched {
         let _ = app.updates.send(root);
@@ -1855,8 +1959,10 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
         "serverId": app.server_id,
         "protocolVersion": 2,
         "trashedProjects":trash,
-        "moreTasks":v["page"].is_number() && tasks.len()+removed.len()==80,
-        "moreEvents":after.is_some() && events.len()==100,
+        "supportsAcknowledgedIds":true,
+        "supportsPrivateOnly":true,
+        "moreTasks":more_tasks,
+        "moreEvents":more_events,
         "projects": projects,
         "tasks": tasks,
         "events": events,
@@ -1942,6 +2048,8 @@ pub async fn undo_task(app: &App, a: &Auth, task_id: Uuid) -> Reply {
                 .execute(&mut *tx)
                 .await?;
             writes.record(proj, succ_id);
+        } else {
+            return Err(conflict("successor_modified"));
         }
         if let Some(o) = body.as_object_mut() {
             o.remove("successor");
@@ -1965,14 +2073,15 @@ pub async fn undo_task(app: &App, a: &Auth, task_id: Uuid) -> Reply {
         .bind(&body)
         .execute(&mut *tx)
         .await?;
+    writes.record(proj, task_id);
+    writes.commit(&mut tx).await?;
+    lock_event_references(&mut tx, &[a.uid], &[proj]).await?;
     query("INSERT INTO events(project,actor,task,action) VALUES($1,$2,$3,'edit')")
         .bind(proj)
         .bind(a.uid)
         .bind(task_id)
         .execute(&mut *tx)
         .await?;
-    writes.record(proj, task_id);
-    writes.commit(&mut tx).await?;
     tx.commit().await?;
     let root_opt = projects
         .iter()
@@ -2194,6 +2303,70 @@ pub async fn watch(State(app): State<App>, h: HeaderMap, Json(v): Json<V>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn completion_uses_offline_time_and_task_zone() {
+        let instant = chrono::DateTime::parse_from_rfc3339("2026-03-26T23:45:00-03:00").unwrap();
+        let local = completion_clock(&json!({"zone":"Europe/Berlin"}), instant)
+            .ok()
+            .unwrap();
+        assert_eq!(local.to_string(), "2026-03-27 03:45:00");
+        assert_eq!(
+            completion_clock(&json!({}), instant).ok(),
+            Some(instant.naive_local())
+        );
+    }
+
+    #[test]
+    fn disable_repeat_resets_counters() {
+        let old = json!({"title":"a","day":"2026-12-19","daily":true,"completedCount":3,
+            "recurrence":{"freq":"daily","completedCount":3,"consumedCount":5}});
+        let updated = merge(&old, &old, &json!({"daily":false})).ok().unwrap();
+        assert!(updated.get("completedCount").is_none());
+        assert!(updated.get("recurrence").is_none());
+    }
+
+    #[test]
+    fn delete_permission_only_allows_delete() {
+        let auth = Auth {
+            uid: Uuid::new_v4(),
+            kind: "api".into(),
+            permissions: vec!["tasks:delete".into()],
+            scopes: vec![],
+            all_projects: true,
+            write: true,
+            family: None,
+            fresh: false,
+        };
+        let old = json!({"title":"old"});
+        assert!(allows_edit(
+            &auth,
+            &old,
+            &old,
+            &json!({"title":"old","deleted":true})
+        ));
+        assert!(!allows_edit(
+            &auth,
+            &old,
+            &old,
+            &json!({"title":"new","deleted":true})
+        ));
+        assert!(!allows_edit(&auth, &old, &old, &json!({"title":"new"})));
+    }
+
+    #[test]
+    fn documented_reminders_are_valid() {
+        let raw = include_str!("../docs/access.md");
+        let body = raw
+            .split("```json")
+            .nth(1)
+            .unwrap()
+            .split("```")
+            .next()
+            .unwrap();
+        let sample: V = serde_json::from_str(body).unwrap();
+        assert_eq!(sample["reminders"], json!([75]));
+        assert!(merge(&V::Null, &V::Null, &sample).is_ok());
+    }
     #[test]
     fn separate_fields() {
         let b = json!({"title":"a","priority":4});

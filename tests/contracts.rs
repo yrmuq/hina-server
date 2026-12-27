@@ -694,7 +694,7 @@ fn full_server_contracts() {
         let created = client.call(
             "POST",
             "/api/v1/tasks",
-            Some(&json!({"title": "Lamp", "tags": ["lighting"]})),
+            Some(&json!({"title":"Lamp","tags":["lighting"],"subtasks":[{"title":"Choose"},{"title":"Install"}]})),
             &api_tok,
             200,
             false,
@@ -702,6 +702,43 @@ fn full_server_contracts() {
         );
         assert_eq!(created["id"], idem);
     }
+    client.call(
+        "POST",
+        "/api/v1/tasks",
+        Some(&json!({"title":"Different"})),
+        &api_tok,
+        409,
+        false,
+        Some(&idem),
+    );
+    client.call(
+        "PATCH",
+        &format!("/api/v1/tasks/{idem}"),
+        Some(&json!({"subtasks":[{"title":"Extra"}]})),
+        &api_tok,
+        200,
+        false,
+        None,
+    );
+    let lamp = client.call("GET", "/api/v1/tasks", None, &api_tok, 200, false, None);
+    let children: Vec<_> = lamp["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["parent"] == idem)
+        .collect();
+    assert_eq!(children.len(), 3);
+    assert!(children.iter().any(|t| t["title"] == "Extra"));
+    client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"page":0,"changes":[{"mutation":Uuid::new_v4(),
+        "privateOnly":true,"body":{"id":Uuid::new_v4(),"title":"Private","project":project}}]})),
+        &alice,
+        403,
+        false,
+        None,
+    );
     let q_res = client.call(
         "GET",
         "/api/v1/tasks?q=lamp&tag=lighting",
@@ -982,6 +1019,38 @@ fn full_server_contracts() {
         None,
     );
 
+    let only_delete = client.call(
+        "POST",
+        "/api/v1/grants",
+        Some(&json!({"project":project,"kind":"api","permissions":["tasks:delete"]})),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    let next_id = closed_again["successor"].as_str().unwrap();
+    let next_url = format!("/api/v1/tasks/{next_id}");
+    client.call(
+        "DELETE",
+        &next_url,
+        None,
+        only_delete["token"].as_str().unwrap(),
+        200,
+        false,
+        None,
+    );
+    let undo = format!("/api/v1/tasks/{}/undo", monthly["id"].as_str().unwrap());
+    client.call("POST", &undo, Some(&json!({})), &api_tok, 409, false, None);
+    client.call(
+        "DELETE",
+        &format!("/api/v1/trash/{next_id}"),
+        None,
+        &alice,
+        200,
+        false,
+        None,
+    );
+    client.call("POST", &undo, Some(&json!({})), &api_tok, 409, false, None);
     // Zone field round-trip + API token preferences access
     let zoned = client.call(
         "PATCH",
@@ -1057,6 +1126,30 @@ fn full_server_contracts() {
         .as_str()
         .unwrap()
         .to_owned();
+    let imported = Uuid::new_v4();
+    let offline = client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(
+            &json!({"changes":[{"mutation":Uuid::new_v4(),"privateOnly":true,
+            "body":{"id":imported,"project":proj2,"title":"Offline completion","day":"2025-01-01",
+                "zone":"Europe/Moscow","recurrence":{"freq":"daily","mode":"after_completion"},
+                "done":true,"completedAt":"2025-01-02T22:30:00Z"}}]}),
+        ),
+        &alice,
+        200,
+        false,
+        None,
+    );
+    let all = offline["tasks"].as_array().unwrap();
+    let done = all
+        .iter()
+        .find(|t| t["id"] == imported.to_string())
+        .unwrap();
+    let next = all.iter().find(|t| t["id"] == done["successor"]).unwrap();
+    assert_eq!(next["day"], "2025-01-04");
+    assert_eq!(next["recurrence"]["completedCount"], 1);
+    assert_eq!(next["recurrence"]["consumedCount"], 1);
     let move_tok = client.call(
         "POST",
         "/api/v1/grants",
@@ -1422,6 +1515,25 @@ fn full_server_contracts() {
         assert_eq!(batch.len(), 80);
         assert!(batch.iter().all(|t| !previous_page.contains(&t["id"])));
         previous_page.extend(batch.iter().map(|t| t["id"].clone()));
+    }
+    for count in [80, 81, 160] {
+        let ids: Vec<_> = previous_page.iter().take(count).cloned().collect();
+        // Page 2 requests acknowledged rows without reapplying the original changes.
+        let page = client.call(
+            "POST",
+            "/api/v1/sync",
+            Some(&json!({"changes":[], "page":80,
+            "versions":last_versions,"acknowledgedIds":ids})),
+            &alice,
+            200,
+            false,
+            None,
+        );
+        assert_eq!(page["supportsAcknowledgedIds"], true);
+        assert_eq!(page["supportsPrivateOnly"], true);
+        assert_eq!(page["tasks"].as_array().unwrap().len(), count - 80);
+        assert_eq!(page["moreTasks"], false);
+        assert_eq!(page["versions"], last_versions);
     }
     let limited = client.call(
         "GET",

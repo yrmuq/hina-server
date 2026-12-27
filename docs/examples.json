@@ -2,6 +2,20 @@
   "version": 2,
   "recurrence": [
     {
+      "name": "missed_slots_exhaust_limit",
+      "task": {"day": "2026-12-14", "daily": true, "recurrence": {"freq": "daily", "interval": 1, "maxCount": 3}},
+      "today": "2026-12-17",
+      "missed": 3,
+      "next": null
+    },
+    {
+      "name": "consumed_slots_survive_another_completion",
+      "task": {"day": "2026-12-16", "daily": true, "recurrence": {"freq": "daily", "interval": 1, "maxCount": 3, "completedCount": 1, "consumedCount": 2}},
+      "today": "2026-12-16",
+      "missed": 0,
+      "next": null
+    },
+    {
       "name": "daily_7_missed_closes_all",
       "task": {"day": "2026-12-14", "daily": true, "repeat": "daily"},
       "today": "2026-12-21",

@@ -50,6 +50,11 @@ A batch returns one result per command. Distinguish applied, duplicate, conflict
 
 ## Optional native sync fields
 
-Send `page: 0` to opt in to pages of 80 total tasks and removals. Repeat the request with the same mutation IDs and increment the offset by 80 while `moreTasks` is true. Discard partial snapshots if project versions change. Use `ackOnly: true` only for intermediate writes, then reconcile with a snapshot. Send `includeTrash: true` for the separate owner-only `trashedProjects` list. Purge replies include `removedIds` and `removedProjects`.
+Send `page: 0` to opt in to pages of 80 total tasks and removals. Increment the offset by 80 while `moreTasks` is true and keep the original version map. If the first response includes `supportsAcknowledgedIds: true`, send `changes: []` on continuation pages with `acknowledgedIds` set to the original batch’s task IDs (up to 256). The server checks access on every page. For older servers repeat the unchanged batch with the same mutation IDs. Discard partial snapshots if project versions change. Use `ackOnly: true` only for intermediate writes, then reconcile with a snapshot. Send `includeTrash: true` for the separate owner-only `trashedProjects` list. Purge replies include `removedIds` and `removedProjects`.
 
 After initial sync send `afterEvent` with the last processed event ID. Advance to the largest returned ID while `moreEvents` is true. Invite events have a recipient and no task. Explicit clears use a null parent, empty zone and empty reminders array.
+
+
+Check `supportsPrivateOnly: true` before sending private imports. Mark each such command with `privateOnly: true` alongside `mutation` and `body`. The server verifies ownership and that the destination root has no members when applying the change.
+
+On completion send `body.completedAt` as RFC 3339 with the actual offset, including offline completions. A task’s IANA `zone` determines its local clock when supplied. Missing, invalid or future completion times fall back to server time. For a successor, `recurrence.completedCount` counts actual completions and `recurrence.consumedCount` also includes skipped scheduled slots. Older rows default to the completed count.

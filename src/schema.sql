@@ -131,6 +131,11 @@ CREATE INDEX IF NOT EXISTS tasks_trash_cleanup ON tasks(deleted_at) WHERE delete
 CREATE INDEX IF NOT EXISTS tasks_tags_gin ON tasks USING GIN(tags);
 CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(parent) WHERE parent IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS legacy_subtask_backups(
+ task uuid PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+ items jsonb NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS receipts(
  actor uuid REFERENCES accounts,
  mutation uuid NOT NULL,
@@ -147,6 +152,23 @@ CREATE TABLE IF NOT EXISTS events(
  created timestamptz DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS recent_events ON events(project,seq DESC);
+-- Serialize sequence allocation through commit, including across projects.
+CREATE OR REPLACE FUNCTION hina_event_number() RETURNS bigint LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM pg_advisory_xact_lock(17840,2);
+ RETURN nextval('events_seq_seq');
+END $$;
+ALTER TABLE events ALTER COLUMN seq SET DEFAULT hina_event_number();
+-- A restored database may contain explicit event IDs ahead of its sequence.
+DO $$
+DECLARE high_water bigint;
+BEGIN
+ SELECT max(seq) INTO high_water FROM events;
+ IF EXISTS (SELECT 1 FROM events_seq_seq WHERE high_water > last_value
+            OR (high_water = last_value AND NOT is_called)) THEN
+   PERFORM setval('events_seq_seq',high_water,true);
+ END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS images(
  id uuid PRIMARY KEY,

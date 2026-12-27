@@ -340,19 +340,7 @@ fn normalize_external_task_body(body: &mut V, a: &Auth, key: Uuid) -> Result<()>
     if obj.get("recurrence").is_some_and(V::is_object) {
         obj.insert("daily".into(), json!(true));
     }
-    // Auto-fill missing subtask UUIDs and done flags for convenient n8n/MCP payloads.
-    if let Some(subs) = obj.get_mut("subtasks").and_then(V::as_array_mut) {
-        for sub in subs {
-            if let Some(so) = sub.as_object_mut() {
-                if !so.contains_key("id") {
-                    so.insert("id".into(), json!(Uuid::new_v4()));
-                }
-                if !so.contains_key("done") {
-                    so.insert("done".into(), json!(false));
-                }
-            }
-        }
-    }
+    // Allocate implicit subtask IDs after claiming the receipt, so retries match.
     // Normalize external image entries like {"type":"external","url":"https://..."} -> {"url":"https://..."}.
     if let Some(imgs) = obj.get_mut("images").and_then(V::as_array_mut) {
         for img in imgs {
@@ -578,30 +566,42 @@ pub async fn add_comment(
     ))
 }
 
+async fn count_tags(app: &App, a: &Auth) -> Result<V> {
+    let rows = query(sqlx_core::sql_str::AssertSqlSafe(format!(
+        r#"WITH allowed AS (
+            SELECT id FROM projects WHERE id IN ({}) AND ($2 OR root=ANY($3))
+        ), totals AS (
+            SELECT tag COLLATE "C" AS tag,count(*) AS total FROM tasks CROSS JOIN LATERAL unnest(tags) AS tag
+            WHERE project IN (SELECT id FROM allowed) AND deleted_at IS NULL GROUP BY 1
+        )
+        SELECT tag,total FROM totals
+        UNION ALL SELECT NULL,0 WHERE NOT EXISTS(SELECT 1 FROM allowed) AND NOT $2
+        ORDER BY tag"#, tasks::ACCESS
+    )))
+    .bind(a.uid)
+    .bind(a.kind == "native" || a.all_projects)
+    .bind(&a.scopes)
+    .fetch_all(&app.pool)
+    .await?;
+    if rows
+        .first()
+        .is_some_and(|r| r.get::<Option<String>, _>("tag").is_none())
+    {
+        return Err(denied());
+    }
+    let tags: Vec<_> = rows
+        .iter()
+        .map(|r| json!({"name":r.get::<String,_>("tag"),"count":r.get::<i64,_>("total")}))
+        .collect();
+    Ok(json!({"tags": tags}))
+}
+
 pub async fn list_tags(State(app): State<App>, h: HeaderMap) -> Reply {
     let a = api_or_native(&app, &h).await?;
     if !a.can("tasks:read") {
         return Err(denied());
     }
-    let snap = tasks::run(&app, &a, &json!({"changes": []})).await?.0;
-    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-    for t in snap["tasks"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
-        if t["deleted"] == true {
-            continue;
-        }
-        for tag in tasks::extract_tags(t) {
-            *counts.entry(tag).or_default() += 1;
-        }
-    }
-    let tags: Vec<V> = counts
-        .into_iter()
-        .map(|(name, count)| json!({"name": name, "count": count}))
-        .collect();
-    Ok(Json(json!({"tags": tags})))
+    Ok(Json(count_tags(&app, &a).await?))
 }
 
 pub async fn openapi() -> Json<V> {
@@ -782,28 +782,7 @@ pub async fn mcp(
                         .cloned()
                         .ok_or_else(not_found)?
                 }
-                "list_tags" if a.can("tasks:read") => {
-                    let snap = tasks::run(&app, &a, &json!({"changes": []})).await?.0;
-                    let mut counts: std::collections::BTreeMap<String, usize> =
-                        std::collections::BTreeMap::new();
-                    for t in snap["tasks"]
-                        .as_array()
-                        .map(Vec::as_slice)
-                        .unwrap_or_default()
-                    {
-                        if t["deleted"] == true {
-                            continue;
-                        }
-                        for tag in tasks::extract_tags(t) {
-                            *counts.entry(tag).or_default() += 1;
-                        }
-                    }
-                    let tags: Vec<V> = counts
-                        .into_iter()
-                        .map(|(name, count)| json!({"name": name, "count": count}))
-                        .collect();
-                    json!({"tags": tags})
-                }
+                "list_tags" if a.can("tasks:read") => count_tags(&app, &a).await?,
                 "create_task" if a.can("tasks:create") => {
                     add(&app, &a, args.clone(), Uuid::new_v4()).await?.0
                 }
