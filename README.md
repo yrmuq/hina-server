@@ -70,10 +70,10 @@ Use [compose.yaml](compose.yaml) with a placeholder `.env` file (`APP_TAG` unset
 | Container Path | Purpose |
 |---|---|
 | `/data` | Attachments, thumbnails and generated encryption key |
-| `/run/hina/internal` | Private shared volume with the application database password, read-only for Hina |
+| `/run/hina/internal` | Private application password. Only the setup command can write here |
 | `/var/lib/postgresql/data` | PostgreSQL database storage |
 
-For a new installation set `DB_PASSWORD` for the PostgreSQL owner. The Hina image includes the database setup script. The one-shot `prepare` service shares it with PostgreSQL through a Docker volume. PostgreSQL creates the separate application password on its first start.
+For a new installation set `DB_PASSWORD` for the PostgreSQL owner. Use [Docker Compose with post_start support](https://docs.docker.com/compose/how-tos/lifecycle/). Only Hina and PostgreSQL run. Compose gives the owner credentials to a short-lived `hina-server init-db` command inside Hina. It creates a separate login and stores its generated password. The running server uses only that login. Keep `internal` across updates.
 
 Open the private admin page on port `17841`. If prompted, enter the one-time setup code from `/data/setup-code.txt` in the Hina container. Choose a login and password, scan the QR code in an authenticator and enter six digits. Hina signs you in and closes enrollment. Create an invitation for a separate planner account.
 

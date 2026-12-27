@@ -4,7 +4,7 @@
 
 ## Подготовка базы
 
-Скрипт подготовки базы уже включён в образ Hina. Скачивать `db-init.sh` отдельно не нужно. Пароль владельца PostgreSQL задаёшь ты. Служба `prepare` передаёт скрипт PostgreSQL через том Docker и завершается. При первом запуске PostgreSQL создаёт пароль для Hina в `internal/app-password`, а Hina сохраняет свой ключ в `data/hina.key`.
+Нужен Docker Compose с поддержкой [post_start](https://docs.docker.com/compose/how-tos/lifecycle/). Запускаются два контейнера, Hina и PostgreSQL. Пароль владельца базы задаёшь ты. При запуске через Compose короткая команда `init-db` внутри Hina получает данные владельца. При первой установке она создаёт отдельного пользователя `hina_app` и сохраняет его пароль в `internal/app-password`. При следующих запусках с готовым файлом команда пропускает подключение от имени владельца. Сервер работает с ограниченными правами. Папку `internal` сохраняй вместе с базой.
 
 Если админка доступна только в доверенной сети, можно задать `HINA_SETUP_CODE=false`. Тогда администратором станет тот, кто первым завершит регистрацию. Подтверждение через приложение остаётся обязательным. По умолчанию код настройки включён.
 
@@ -23,10 +23,13 @@ chmod 600 .env
 if ! grep -q '^APP_PASSWORD=' .env; then
     printf '\nAPP_PASSWORD=%s\n' "$(openssl rand -hex 32)" >>.env
 fi
-docker compose pull prepare server
+docker compose pull server
 docker compose stop server
 docker compose up -d --wait --force-recreate db
-docker compose exec -T db bash /docker-entrypoint-initdb.d/10-hina.sh
+export APP_PASSWORD
+APP_PASSWORD="$(sed -n 's/^APP_PASSWORD=//p' .env)"
+docker compose exec -T -e APP_PASSWORD db bash -s < db-init.sh
+unset APP_PASSWORD
 docker compose up -d --no-build --pull never server
 ```
 

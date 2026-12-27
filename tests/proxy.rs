@@ -100,7 +100,7 @@ fn proxy_and_nginx_contracts() {
         .unwrap()
         .to_owned();
 
-    // Provision non-privileged database role via db-init.sh
+    // Exercise the same init-db command as the Compose hook.
     assert!(
         Command::new("psql")
             .args(["-X", "-d", "postgres", "-c", "CREATE DATABASE proxy_test"])
@@ -109,28 +109,45 @@ fn proxy_and_nginx_contracts() {
             .unwrap()
             .success()
     );
-    assert!(
-        Command::new("bash")
-            .arg("db-init.sh")
-            .env("PGHOST", &pghost)
-            .env_remove("APP_PASSWORD")
-            .env("HINA_INTERNAL_DIR", &internal)
-            .env("POSTGRES_DB", "proxy_test")
-            .env("POSTGRES_USER", &user)
-            .status()
-            .unwrap()
-            .success()
-    );
-
+    let app_url = format!("postgresql://hina_app@localhost/proxy_test?host={pghost}");
+    let data_dir = root.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let mut setup = Command::new(binary);
+    setup
+        .arg("init-db")
+        .env("DATABASE_URL", &app_url)
+        .env("HINA_INTERNAL_DIR", &internal)
+        .env("HINA_DATA_DIR", &data_dir)
+        .env("HINA_DB_USER", &user)
+        .env("HINA_DB_PASSWORD", rand_hex(32));
+    assert!(setup.status().unwrap().success());
     let file = internal.join("app-password");
-    assert_eq!(fs::read_to_string(&file).unwrap().len(), 64);
+    let original = fs::read_to_string(&file).unwrap();
+    assert_eq!(original.trim().len(), 64);
     assert_eq!(fs::metadata(&file).unwrap().mode() & 0o007, 0);
+    // Simulate interruption between COMMIT and publishing the password.
+    fs::rename(&file, internal.join(".app-password.pending")).unwrap();
+    assert!(setup.status().unwrap().success());
+    setup
+        .env_remove("HINA_DB_PASSWORD")
+        .env_remove("HINA_DB_USER");
+    assert!(setup.status().unwrap().success());
+    assert!(original == fs::read_to_string(&file).unwrap());
+    // Lost credentials must not cause an existing role to be reset.
+    fs::rename(&file, internal.join("backup")).unwrap();
+    setup
+        .env("HINA_DB_USER", &user)
+        .env("HINA_DB_PASSWORD", rand_hex(32));
+    let refused = setup.output().unwrap();
+    assert!(
+        !refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("HINA-DB04")
+    );
+    assert!(!file.exists());
+    fs::rename(internal.join("backup"), &file).unwrap();
+
     let public = free_addr();
     let panel = free_addr();
     let hina_key = rand_hex(32);
-    let data_dir = root.join("data");
-    fs::create_dir_all(&data_dir).unwrap();
-
     // Privileged DB role MUST be refused in proxy mode.
     let priv_url = format!("postgresql://{user}@localhost/proxy_test?host={pghost}");
     let refused = Command::new(binary)
@@ -145,7 +162,6 @@ fn proxy_and_nginx_contracts() {
         .unwrap();
     assert!(!refused.success());
 
-    let app_url = format!("postgresql://hina_app@localhost/proxy_test?host={pghost}");
     let admin_pw = rand_hex(18);
     let admin_sec = seed();
     assert!(

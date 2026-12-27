@@ -11,30 +11,6 @@ use subtle::ConstantTimeEq;
 
 type Startup<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-pub async fn connect() -> Startup<PgPool> {
-    let url = env::var("DATABASE_URL")?;
-    let parsed = url::Url::parse(&url)?;
-    let mut options = url.parse::<sqlx_postgres::PgConnectOptions>()?;
-    if parsed.username() == "hina_app" && parsed.password().is_none() {
-        let path = env::var_os("HINA_INTERNAL_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/run/hina/internal"))
-            .join("app-password");
-        if path.try_exists()? {
-            if !path.symlink_metadata()?.is_file() {
-                return Err("HINA-DB03 invalid internal database password file".into());
-            }
-            let raw = fs::read_to_string(path)?;
-            let password = raw.trim_end();
-            if password.len() != 64 || !password.bytes().all(|c| c.is_ascii_hexdigit()) {
-                return Err("HINA-DB03 invalid internal database password file".into());
-            }
-            options = options.password(password);
-        }
-    }
-    Ok(PgPool::connect_with(options).await?)
-}
-
 fn data_dir() -> PathBuf {
     env::var_os("HINA_DATA_DIR")
         .map(PathBuf::from)
@@ -42,7 +18,7 @@ fn data_dir() -> PathBuf {
 }
 
 // Publish a complete file without replacing anything left by an earlier startup.
-fn private_file(path: &Path, length: usize, allow_create: bool) -> Startup<String> {
+pub(super) fn private_file(path: &Path, length: usize, allow_create: bool) -> Startup<String> {
     if !path.try_exists()? && allow_create {
         let parent = path.parent().ok_or("missing data directory")?;
         fs::create_dir_all(parent)?;

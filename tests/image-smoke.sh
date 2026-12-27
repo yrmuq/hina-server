@@ -27,22 +27,28 @@ for setting in HINA_DATA_DIR=/data HINA_STORAGE_BACKEND=local HINA_PUBLISHED_BIN
     HINA_PUBLIC=0.0.0.0:17840 HINA_PANEL=0.0.0.0:17841; do
     grep -Fxq "$setting" <<<"$defaults"
 done
+test "$(docker compose config --services | sort | xargs)" = "db server"
 docker compose up -d --wait db
 test ! -e db-init.sh
-docker compose exec -T db test -x /docker-entrypoint-initdb.d/10-hina.sh
-docker compose exec -T db psql -U hina -d hina -Atc "SELECT rolsuper FROM pg_roles WHERE rolname='hina_app'" | grep -qx f
-docker compose exec -T db sh -c 'test -s /run/hina/internal/app-password'
-docker compose up --no-deps -d --no-build --pull never server
+docker compose up -d --no-build --pull never server
 bash "$checks/compose.sh"
+docker compose exec -T db psql -U hina -d hina -Atc "SELECT rolsuper OR rolcreatedb OR rolcreaterole FROM pg_roles WHERE rolname='hina_app'" | grep -qx f
+docker compose exec -T server sh -ec '
+    test "$(id -u)" = 17840
+    test -z "${HINA_DB_USER+x}${HINA_DB_PASSWORD+x}"
+    test -r /run/hina/internal/app-password
+    test ! -w /run/hina/internal/app-password
+    test ! -w /run/hina/internal
+'
 curl -fsS http://127.0.0.1:17841/setup | grep -q '"required":true'
 docker compose exec -T server sh -c 'test -s /data/hina.key && test -s /data/setup-code.txt'
 curl -fsS -H 'Host: hina.lan' http://127.0.0.1:17841/setup | grep -q '"needsProof":true'
 test "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Host: hina.lan' --json '{}' http://127.0.0.1:17841/setup/start)" = 401
+# Recreate both services against the same volumes. The password must still work.
+docker compose down
+docker compose up -d --no-build --pull never server
+bash "$checks/compose.sh"
 docker compose stop server
-# The staged script can be refreshed without rotating the application's password.
-docker compose run --rm --no-deps --pull never prepare
-docker compose restart db
-docker compose up --no-deps -d --wait db
 custom=$(docker compose run --rm -d --no-deps \
     -e HINA_PUBLIC=0.0.0.0:18840 -e HINA_PANEL=0.0.0.0:18841 \
     -e HINA_SETUP_CODE=false -e HINA_DATA_DIR=/data/custom -e HINA_KEY_FILE=/data/hina.key \

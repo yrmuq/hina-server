@@ -1,5 +1,6 @@
 mod admin;
 mod api;
+mod db_setup;
 mod delta;
 mod details;
 mod errors;
@@ -472,7 +473,10 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| ".".into()));
         return proxy_conf::run(&host, &dir);
     }
-    let pool = first_run::connect().await?;
+    if command.as_deref() == Some("init-db") {
+        return db_setup::initialize().await;
+    }
+    let pool = db_setup::connect().await?;
     let proxy = security::proxy_config(&pool).await?;
     raw_sql(include_str!("schema.sql")).execute(&pool).await?;
     tasks::migrate_inline_subtasks(&pool)

@@ -7,6 +7,9 @@
 | `HINA-DB01` | Unexpected PostgreSQL query or transaction error |
 | `HINA-DB02` | Unique constraint violation (duplicate login, project, or identifier) |
 | `HINA-DB03` | Invalid internal database password file |
+| `HINA-DB04` | Existing application role without matching credentials. Restore the original internal volume and database together |
+| `HINA-DB05` | The application login has elevated permissions or role memberships. Restore a dedicated unprivileged login |
+| `HINA-DB06` | First startup failed. Check the Compose post_start hook, mount ownership, owner credentials and application database URL |
 | `HINA-KEY01` | The master key file is missing, malformed or inaccessible. Restore the original key for an existing database |
 | `HINA-KEY02` | The supplied master key does not match the database |
 | `HINA-SET01` | Cannot prepare the private first-run setup code in the data directory |

@@ -1,31 +1,13 @@
 services:
-  prepare:
-    image: ghcr.io/yrmuq/hina-server:${APP_TAG:-latest}
-    user: "0:0"
-    network_mode: none
-    read_only: true
-    security_opt: [no-new-privileges:true]
-    entrypoint: ["/usr/local/bin/hina-db-init", "stage"]
-    volumes:
-      - hina_init:/run/hina/init
-      - data:/data
   db:
-    depends_on:
-      prepare:
-        condition: service_completed_successfully
     image: postgres:17.12@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a
-    entrypoint: ["bash", "/docker-entrypoint-initdb.d/10-hina.sh", "start-postgres"]
-    command: ["postgres"]
     restart: unless-stopped
     environment:
-      APP_PASSWORD: ${APP_PASSWORD:-}
       POSTGRES_DB: hina
       POSTGRES_USER: hina
       POSTGRES_PASSWORD: ${DB_PASSWORD:?set the database owner password}
     volumes:
-      - hina_init:/docker-entrypoint-initdb.d:ro
       - pg:/var/lib/postgresql/data
-      - internal:/run/hina/internal
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "hina"]
       interval: 5s
@@ -39,13 +21,20 @@ services:
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]
+    cap_add: [CHOWN]
     security_opt: [no-new-privileges:true]
+    post_start:
+      - command: ["/usr/local/bin/hina-server", "init-db"]
+        user: "0:17840"
+        environment:
+          HINA_DB_USER: hina
+          HINA_DB_PASSWORD: "${DB_PASSWORD:?set the database owner password}"
     ports:
       - "${PUBLIC_BIND:-127.0.0.1}:${PUBLIC_PORT:-17840}:17840"
       - "${ADMIN_BIND:-127.0.0.1}:${ADMIN_PORT:-17841}:17841"
     volumes:
       - data:/data
-      - internal:/run/hina/internal:ro
+      - internal:/run/hina/internal
       - "${FCM_CONFIG_FILE:-/dev/null}:/run/hina/firebase.json:ro"
     environment:
       HINA_SETUP_CODE: "${HINA_SETUP_CODE:-true}"
@@ -59,7 +48,6 @@ services:
       HINA_PROXY_KEY: ${HINA_PROXY_KEY:-}
       FCM_CONFIG_FILE: "${FCM_CONFIG_FILE:+/run/hina/firebase.json}"
 volumes:
-  hina_init:
   internal:
   pg:
   data:
