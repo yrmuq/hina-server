@@ -19,6 +19,8 @@
 - A wake notification is a hint. Recheck project membership when fetching data and periodically refresh even if no hint was received.
 - Load Firebase FCM exclusively from a single read-only combined `FCM_CONFIG_FILE` JSON (`project_id`, `client_email`, `private_key`, optional `token_uri`, `api_key`, `sender_id`/`messaging_sender_id`, `app_id`, optional `dev_app_id`), keeping the private key strictly on the server while exposing only public client fields to devices (`project`, `appId`, `devAppId`, `sender`, `apiKey`) and `firebaseEmail` to the admin console. Log `HINA-PUSH03` and continue without FCM if `FCM_CONFIG_FILE` is invalid.
 - Undo a generated repeat only when the exact generated family is still intact. Restore cascades only within the original deletion group. Shared storage survives until its last reference is removed.
+- When moving and completing a series together, clone only its active source-project branch after relocating images. Leave existing destination-project branches independent.
+- Restoring a detached subproject changes the root of its entire branch, including descendants still in trash. Only restore entries from the matching deletion group.
 - Check private import ownership and membership in the same transaction as the write. Sharing must update the root row to invalidate concurrent private snapshots.
 - Allocate event numbers at the end of each write transaction in commit order across projects. A client advances one cursor across all visible projects.
 - Preserve the original inline subtask list on conversion failure. A successful conversion must advertise both the parent and all new child rows to existing sync clients.

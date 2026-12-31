@@ -224,6 +224,164 @@ fn handle_webhook_conn(
     Ok(())
 }
 
+fn check_move_and_complete(client: &Client, alice: &str, from: &str, to: &str, image: &str) {
+    let series = Uuid::new_v4().to_string();
+    let child = Uuid::new_v4().to_string();
+    let nested = Uuid::new_v4().to_string();
+    let other = Uuid::new_v4().to_string();
+    let sync = |request: &V| {
+        client.call(
+            "POST",
+            "/api/v1/sync",
+            Some(request),
+            alice,
+            200,
+            false,
+            None,
+        )
+    };
+    let initial = sync(&json!({"only":series, "changes":[
+        {"mutation":Uuid::new_v4(),"body":{"id":series,"title":"Move series","project":from,
+            "daily":true,"repeat":"daily","day":"2040-01-02","done":false}},
+        {"mutation":Uuid::new_v4(),"body":{"id":child,"parent":series,"title":"Move child",
+            "project":from,"images":[{"uploadId":image}]}},
+        {"mutation":Uuid::new_v4(),"body":{"id":nested,"parent":child,"title":"Nested","project":from}},
+        {"mutation":Uuid::new_v4(),"body":{"id":other,"parent":series,"title":"Separate","project":to}}
+    ]}));
+    let base = &initial["tasks"][0];
+    let request = json!({"changes":[{"mutation":Uuid::new_v4(),"base":base,
+        "body":{"id":series,"project":to,"done":true}}]});
+    let result = sync(&request);
+    let all = result["tasks"].as_array().unwrap();
+    let original = |id: &str| all.iter().find(|t| t["id"] == id).unwrap();
+    for id in [&series, &child, &nested] {
+        assert_eq!(original(id)["project"], to);
+    }
+    let next = &original(&series)["successor"];
+    assert_eq!(original(next.as_str().unwrap())["project"], to);
+    let copies: Vec<_> = all.iter().filter(|t| t["parent"] == *next).collect();
+    assert_eq!(copies.len(), 1);
+    let copy = copies[0];
+    assert_eq!(copy["title"], "Move child");
+    assert_eq!(copy["project"], to);
+    let relocated = &original(&child)["images"][0]["uploadId"];
+    assert!(relocated.is_string() && relocated != image);
+    assert_eq!(copy["images"][0]["uploadId"], *relocated);
+    assert!(
+        all.iter()
+            .any(|t| t["parent"] == copy["id"] && t["title"] == "Nested" && t["project"] == to)
+    );
+    assert_eq!(sync(&request)["versions"], result["versions"]);
+    client.call(
+        "POST",
+        &format!("/api/v1/tasks/{series}/undo"),
+        Some(&json!({})),
+        alice,
+        200,
+        false,
+        None,
+    );
+    let undone = sync(&json!({"changes":[]}));
+    let remaining = undone["tasks"].as_array().unwrap();
+    assert!(
+        remaining
+            .iter()
+            .all(|t| t["id"] != *next && t["parent"] != *next && t["parent"] != copy["id"])
+    );
+    assert!(
+        remaining
+            .iter()
+            .any(|t| t["id"] == other && t["parent"] == series)
+    );
+    assert!(
+        remaining
+            .iter()
+            .any(|t| t["id"] == nested && t["parent"] == child)
+    );
+}
+
+fn check_separate_project_restore(client: &Client, alice: &str, bob: &str, shared: &str) {
+    let add = |name: &str, parent: &str| {
+        let id = Uuid::new_v4().to_string();
+        client.call(
+            "POST",
+            "/api/v1/projects",
+            Some(&json!({"id":id,"name":name,"parent":parent})),
+            alice,
+            200,
+            false,
+            None,
+        );
+        id
+    };
+    let outer = add("Outer", shared);
+    let middle = add("Middle", &outer);
+    let inner = add("Inner", &middle);
+    let projects =
+        |actor: &str| client.call("GET", "/api/v1/projects", None, actor, 200, false, None);
+    assert!(
+        projects(bob)["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == inner)
+    );
+    for id in [&inner, &outer] {
+        client.call(
+            "DELETE",
+            &format!("/api/v1/projects/{id}"),
+            None,
+            alice,
+            200,
+            false,
+            None,
+        );
+    }
+    let restore = |id: &str| {
+        client.call(
+            "POST",
+            &format!("/api/v1/projects/{id}/restore"),
+            Some(&json!({})),
+            alice,
+            200,
+            false,
+            None,
+        )
+    };
+    assert_eq!(restore(&middle)["restored"], 1);
+    let result = client.call(
+        "POST",
+        "/api/v1/sync",
+        Some(&json!({"changes":[],"includeTrash":true})),
+        alice,
+        200,
+        false,
+        None,
+    );
+    assert!(
+        result["trashedProjects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == inner && p["root"] == middle)
+    );
+    assert_eq!(restore(&inner)["restored"], 1);
+    assert!(
+        projects(alice)["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == inner && p["parent"] == middle && p["root"] == middle)
+    );
+    assert!(
+        projects(bob)["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["id"] != inner && p["id"] != middle)
+    );
+}
+
 #[test]
 #[ignore = "requires disposable PostgreSQL via HINA_DISPOSABLE=yes and DATABASE_URL"]
 fn full_server_contracts() {
@@ -1228,6 +1386,9 @@ fn full_server_contracts() {
             .0,
         200
     );
+
+    check_move_and_complete(&client, &alice, &project, &proj2, &img_id);
+    check_separate_project_restore(&client, &alice, &bob, &project);
 
     // Archived projects filter & permanent trash purge endpoints
     let arch_proj = client.call(

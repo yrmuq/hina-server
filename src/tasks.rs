@@ -690,38 +690,49 @@ pub async fn restore_project(State(app): State<App>, Path(id): Path<Uuid>, h: He
         return Err(denied());
     }
     // Detach restored subproject (and rebase root across its subtree) if its parent is still trashed.
-    let sub_ids: Vec<Uuid> = query_scalar(
-        "WITH RECURSIVE tree AS ( \
-           SELECT id FROM projects WHERE id=$1 \
-           UNION ALL \
-           SELECT p.id FROM projects p JOIN tree t ON p.parent=t.id \
-         ) SELECT id FROM tree",
+    let branch: Vec<Uuid> = query_scalar(
+        "WITH RECURSIVE tree AS (
+           SELECT id FROM projects WHERE id=$1
+           UNION ALL
+           SELECT p.id FROM projects p JOIN tree t ON p.parent=t.id
+         ) SELECT p.id FROM projects p JOIN tree t ON t.id=p.id ORDER BY p.id FOR UPDATE OF p",
     )
     .bind(id)
     .fetch_all(&mut *tx)
     .await?;
-    let sub_ids: Vec<Uuid> = query_scalar("SELECT id FROM projects WHERE id=ANY($1) AND deleted_at=(SELECT deleted_at FROM projects WHERE id=$2)").bind(sub_ids).bind(id).fetch_all(&mut *tx).await?;
-    let mut active_root = root;
+    let mut active_root = id;
     if let Some(pid) = parent {
-        let par_deleted: bool =
-            query_scalar("SELECT deleted_at IS NOT NULL FROM projects WHERE id=$1")
+        let parent_root: Option<Uuid> =
+            query_scalar("SELECT root FROM projects WHERE id=$1 AND deleted_at IS NULL FOR SHARE")
                 .bind(pid)
                 .fetch_optional(&mut *tx)
-                .await?
-                .unwrap_or(true);
-        if par_deleted {
+                .await?;
+        if let Some(current) = parent_root {
+            if !a.allows_root(current) {
+                return Err(denied());
+            }
+            active_root = current;
+        } else {
             query("UPDATE projects SET parent=NULL WHERE id=$1")
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
-            query("UPDATE projects SET root=$1 WHERE id=ANY($2)")
-                .bind(id)
-                .bind(&sub_ids)
-                .execute(&mut *tx)
-                .await?;
-            active_root = id;
         }
     }
+
+    // All descendants inherit the new root, including those still in a separate trash group.
+    query("UPDATE projects SET root=$1 WHERE id=ANY($2) AND root<>$1")
+        .bind(active_root)
+        .bind(&branch)
+        .execute(&mut *tx)
+        .await?;
+    let sub_ids: Vec<Uuid> = query_scalar(
+        "SELECT id FROM projects WHERE id=ANY($1) AND deleted_at=(SELECT deleted_at FROM projects WHERE id=$2)",
+    )
+    .bind(&branch)
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await?;
 
     let restored_rows = query(
         "UPDATE tasks SET deleted_at=NULL, \
@@ -1273,6 +1284,59 @@ async fn relocate_images(
     Ok(!mapped.is_empty())
 }
 
+// Keep the source branch separate from subtasks already living in the destination.
+async fn move_descendants(
+    tx: &mut security::Tx<'_>,
+    parent: Uuid,
+    from: Uuid,
+    to: Uuid,
+    writes: &mut delta::Writes,
+) -> Result<Vec<Uuid>> {
+    let ids: Vec<_> = fetch_descendants(tx, parent, from)
+        .await?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(ids);
+    }
+    let moved = query(
+        "UPDATE tasks SET project=$2, body=jsonb_set(body,'{project}',to_jsonb($2::text)),
+         rev=rev+1, updated=now() WHERE id=ANY($1) AND project=$3",
+    )
+    .bind(&ids)
+    .bind(to)
+    .bind(from)
+    .execute(&mut **tx)
+    .await?;
+    if moved.rows_affected() != ids.len() as u64 {
+        return Err(conflict("conflict"));
+    }
+    let rows = query(
+        "SELECT id,body FROM tasks WHERE id=ANY($1)
+         AND jsonb_array_length(coalesce(nullif(body->'images','null'::jsonb),'[]'))>0",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    for row in rows {
+        let id = row.get("id");
+        let mut doc = row.get("body");
+        if relocate_images(tx, id, from, to, &mut doc).await? {
+            query("UPDATE tasks SET body=$2 WHERE id=$1")
+                .bind(id)
+                .bind(doc)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    for &id in &ids {
+        writes.record(from, id);
+        writes.record(to, id);
+    }
+    Ok(ids)
+}
+
 fn completion_clock(
     task: &V,
     instant: chrono::DateTime<chrono::FixedOffset>,
@@ -1540,7 +1604,7 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
         let moving_across = !old.is_null() && old["project"] != body["project"];
-        if moving_across {
+        let moved_ids = if moving_across {
             let same_root = projects
                 .iter()
                 .find(|p| p["id"] == old["project"])
@@ -1553,10 +1617,12 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
             if !owners && !same_root {
                 return Err(denied());
             }
-        }
-        if moving_across {
-            relocate_images(&mut tx, id, api::id(&old["project"])?, project, &mut body).await?;
-        }
+            let from = api::id(&old["project"])?;
+            relocate_images(&mut tx, id, from, project, &mut body).await?;
+            Some(move_descendants(&mut tx, id, from, project, &mut writes).await?)
+        } else {
+            None
+        };
         if let Some(images) = body["images"].as_array() {
             let uploads = images
                 .iter()
@@ -1648,15 +1714,16 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                     let desc_rows = query(
                         "WITH RECURSIVE tree AS ( \
                            SELECT id, parent, body, sort_order, tags, 1 AS depth FROM tasks \
-                           WHERE parent=$1 AND project=$2 AND deleted_at IS NULL \
+                           WHERE parent=$1 AND project=$2 AND deleted_at IS NULL AND ($3::uuid[] IS NULL OR id=ANY($3)) \
                            UNION ALL \
                            SELECT t.id, t.parent, t.body, t.sort_order, t.tags, tree.depth + 1 FROM tasks t \
                            JOIN tree ON t.parent = tree.id \
-                           WHERE t.project=$2 AND t.deleted_at IS NULL AND tree.depth < 64 \
+                           WHERE t.project=$2 AND t.deleted_at IS NULL AND tree.depth < 64 AND ($3::uuid[] IS NULL OR t.id=ANY($3)) \
                          ) SELECT id, parent, body, sort_order, tags FROM tree ORDER BY depth, id",
                     )
                     .bind(id)
                     .bind(project)
+                    .bind(moved_ids.as_deref())
                     .fetch_all(&mut *tx)
                     .await?;
                     let mut id_map = std::collections::HashMap::new();
@@ -1794,68 +1861,43 @@ pub async fn run(app: &App, a: &Auth, v: &V) -> Reply {
                 .await?;
         }
 
-        // Cascade project move, soft-delete, and restore to descendant subtasks.
-        if rev > 0 {
-            let moved_proj = !old.is_null() && old["project"] != body["project"];
-            let trashed_now = body["deleted"] == true && old["deleted"] != true;
-            let restored_now = old["deleted"] == true && body["deleted"] != true;
-            if moved_proj || trashed_now || restored_now {
-                let desc_proj = if moved_proj {
-                    api::id(&old["project"]).unwrap_or(project)
-                } else {
-                    project
-                };
-                let descs = fetch_descendants(&mut tx, id, desc_proj).await?;
-                if !descs.is_empty() {
-                    let desc_ids: Vec<Uuid> = descs.iter().map(|(did, _)| *did).collect();
-                    if moved_proj {
-                        query(
-                            "UPDATE tasks SET project=$2, body=jsonb_set(body,'{project}',to_jsonb($2::text)), \
-                             rev=rev+1, updated=now() WHERE id=ANY($1)",
-                        )
-                        .bind(&desc_ids)
-                        .bind(project)
-                        .execute(&mut *tx)
-                        .await?;
-                        let rows=query("SELECT id,body FROM tasks WHERE id=ANY($1) AND jsonb_array_length(coalesce(nullif(body->'images','null'::jsonb),'[]'))>0").bind(&desc_ids).fetch_all(&mut *tx).await?;
-                        for row in rows {
-                            let did = row.get("id");
-                            let mut doc = row.get("body");
-                            if relocate_images(&mut tx, did, desc_proj, project, &mut doc).await? {
-                                query("UPDATE tasks SET body=$2 WHERE id=$1")
-                                    .bind(did)
-                                    .bind(doc)
-                                    .execute(&mut *tx)
-                                    .await?;
-                            }
-                        }
-                    }
-                    if trashed_now {
-                        let ts = chrono::Utc::now().to_rfc3339();
-                        query(
-                            "UPDATE tasks SET deleted_at=(SELECT deleted_at FROM tasks WHERE id=$3), \
-                             body=jsonb_set(jsonb_set(body,'{deleted}','true'::jsonb),'{deletedAt}',to_jsonb($2::text)), \
-                             rev=rev+1, updated=now() WHERE id=ANY($1) AND deleted_at IS NULL",
-                        )
-                        .bind(&desc_ids)
-                        .bind(&ts).bind(id)
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    if restored_now {
-                        query(
-                            "UPDATE tasks SET deleted_at=NULL, \
-                             body=jsonb_set(body,'{deleted}','false'::jsonb) - 'deletedAt', \
-                             rev=rev+1, updated=now() WHERE id=ANY($1) AND deleted_at=$2::text::timestamptz",
-                        )
-                        .bind(&desc_ids).bind(trash_stamp)
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    for (did, old_dp) in descs {
-                        writes.record(old_dp, did);
-                        writes.record(project, did);
-                    }
+        let trashed_now = body["deleted"] == true && old["deleted"] != true;
+        let restored_now = old["deleted"] == true && body["deleted"] != true;
+        if rev > 0 && (trashed_now || restored_now) {
+            let desc_ids = if let Some(ids) = moved_ids {
+                ids
+            } else {
+                fetch_descendants(&mut tx, id, project)
+                    .await?
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect()
+            };
+            if !desc_ids.is_empty() {
+                if trashed_now {
+                    let ts = chrono::Utc::now().to_rfc3339();
+                    query(
+                        "UPDATE tasks SET deleted_at=(SELECT deleted_at FROM tasks WHERE id=$3), \
+                         body=jsonb_set(jsonb_set(body,'{deleted}','true'::jsonb),'{deletedAt}',to_jsonb($2::text)), \
+                         rev=rev+1, updated=now() WHERE id=ANY($1) AND deleted_at IS NULL",
+                    )
+                    .bind(&desc_ids)
+                    .bind(&ts).bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                if restored_now {
+                    query(
+                        "UPDATE tasks SET deleted_at=NULL, \
+                         body=jsonb_set(body,'{deleted}','false'::jsonb) - 'deletedAt', \
+                         rev=rev+1, updated=now() WHERE id=ANY($1) AND deleted_at=$2::text::timestamptz",
+                    )
+                    .bind(&desc_ids).bind(trash_stamp)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                for child in desc_ids {
+                    writes.record(project, child);
                 }
             }
         }
